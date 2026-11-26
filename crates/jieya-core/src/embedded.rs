@@ -1,26 +1,66 @@
-//! 定位视频/SFX 文件里的内嵌 ZIP，去掉前缀和干扰尾部后交给正常解压流程。
+//! 定位视频/SFX 文件里的内嵌压缩包（ZIP / 7z），去掉前缀和干扰尾部后交给正常解压流程。
 //!
-//! 素材站常见的「.mp4 其实是 ZIP + 视频壳」：ZIP 数据前面有一段视频头，
-//! 后面被拼了 RAR 之类的假数据。直接扔给 7z 会认错，所以这里用**尾部的
-//! 中央目录**反推真实边界，只复制 [start, end) 那一段出来解。
+//! 素材站常见的「.mp4 其实是 压缩包 + 视频壳」：包数据前面有一段视频头，
+//! 后面被拼了 RAR 之类的假数据。直接扔给 7z 会认错，所以这里要反推真实边界，
+//! 只复制 [start, end) 那一段出来解。
 //!
-//! 只读尾部 1 MB 做验证，普通大视频不会被全文件扫描。
+//! 两种载体各有依据：
+//! - **ZIP**：靠尾部的中央目录反推，普通包读尾部 1 MB 即可；
+//! - **7z**：起始头里写着元数据头的偏移/长度，所以只要在开头找到 7z 起始头
+//!   就能算出整包终点。7z 没有尾部目录，被视频头拼过的包 7z 自己认不出来。
+//!
+//! 7z 只在文件开头 4 MB 内找：外壳通常只有几百字节到几 MB，再往后就成了
+//! 整文件扫描，19 GB 的视频不能这么读。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const TAIL_SIZE: u64 = 1024 * 1024;
+/// 找 7z 起始头时最多看开头这么多字节
+const HEAD_SCAN: u64 = 4 * 1024 * 1024;
+/// 7z 元数据头的尺寸上限：超过就当作不是包（正常包不会这么大）
+const HEADER_MAX: u64 = 64 * 1024 * 1024;
+/// 元数据头不超过这个尺寸时再做一次 CRC 复核，假头直接出局
+const HEADER_VERIFY_MAX: u64 = 16 * 1024 * 1024;
+
 const EOCD: [u8; 4] = [b'P', b'K', 0x05, 0x06];
 const ZIP64_EOCD: [u8; 4] = [b'P', b'K', 0x06, 0x06];
 const ZIP64_LOCATOR: [u8; 4] = [b'P', b'K', 0x06, 0x07];
 const LOCAL: [u8; 4] = [b'P', b'K', 0x03, 0x04];
+const SEVENZ: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+
+/// 外壳里藏的是哪种包。两种载体的边界推导方式完全不同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Zip,
+    SevenZ,
+}
+
+impl Kind {
+    /// 与 `detect::sniff_format` 一致的短标签
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Zip => "zip",
+            Kind::SevenZ => "7z",
+        }
+    }
+
+    /// 界面上展示的写法
+    pub fn display(self) -> &'static str {
+        match self {
+            Kind::Zip => "ZIP",
+            Kind::SevenZ => "7z",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EmbeddedZip {
     pub start: u64,
     pub end: u64,
     pub members: Vec<String>,
+    pub kind: Kind,
     cd_abs: u64,
     cd_size: u64,
     count: u64,
@@ -88,8 +128,10 @@ fn find_zip64_tail(tail: &[u8], eocd_pos: usize) -> Option<Zip64Tail> {
     None
 }
 
-/// 从尾部 EOCD 反推 ZIP 的真实起止；普通文件返回 None。
-pub fn find_embedded_zip(path: &Path) -> Option<EmbeddedZip> {
+/// 在视频/SFX 里找内嵌压缩包；普通文件返回 None。
+///
+/// 先看开头有没有 7z 起始头（便宜，读 4 MB 就够），再退回 ZIP 的尾部目录扫描。
+pub fn find_embedded_archive(path: &Path) -> Option<EmbeddedZip> {
     let size = std::fs::metadata(path).ok()?.len();
     if size < 22 {
         return None;
@@ -101,6 +143,93 @@ pub fn find_embedded_zip(path: &Path) -> Option<EmbeddedZip> {
         return None;
     }
 
+    if let Some(z) = find_embedded_7z(&mut f, size) {
+        return Some(z);
+    }
+    zip_from_tail(&mut f, size)
+}
+
+fn le_u64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+}
+
+fn find_forward(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len()).find(|&i| &haystack[i..i + needle.len()] == needle)
+}
+
+/// 视频壳 + 7z：起始头自带「元数据头偏移/长度」，据此能算出整包终点。
+///
+/// 排掉巧合命中靠三道闸：版本号、起始头 CRC（覆盖后 20 字节）、元数据头 CRC。
+fn find_embedded_7z(f: &mut File, size: u64) -> Option<EmbeddedZip> {
+    let scan = size.min(HEAD_SCAN);
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut head = vec![0u8; scan as usize];
+    f.read_exact(&mut head).ok()?;
+
+    let mut at = 0usize;
+    while let Some(rel) = find_forward(&head[at..], &SEVENZ) {
+        let pos = at + rel;
+        at = pos + 1;
+        // 偏移 0 就是普通 7z，交给正常流程；外壳至少得有几个字节
+        if pos < 8 {
+            continue;
+        }
+        let Some(hdr) = head.get(pos..pos + 32) else {
+            break;
+        };
+        // 7-Zip 主版本固定 0，次版本目前到 4/5，留点余量
+        if hdr[6] != 0 || hdr[7] > 9 {
+            continue;
+        }
+        let stored_crc = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        if crc32fast::hash(&hdr[12..32]) != stored_crc {
+            continue;
+        }
+        let nho = le_u64(hdr, 12);
+        let nhs = le_u64(hdr, 20);
+        let nhc = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+        if nhs == 0 || nhs > HEADER_MAX {
+            continue;
+        }
+        let Some(end) = (pos as u64)
+            .checked_add(32)
+            .and_then(|v| v.checked_add(nho))
+            .and_then(|v| v.checked_add(nhs))
+        else {
+            continue;
+        };
+        if end > size {
+            continue;
+        }
+        let hdr_abs = pos as u64 + 32 + nho;
+        if nhs <= HEADER_VERIFY_MAX {
+            f.seek(SeekFrom::Start(hdr_abs)).ok()?;
+            let mut meta = vec![0u8; nhs as usize];
+            if f.read_exact(&mut meta).is_err() {
+                continue;
+            }
+            if crc32fast::hash(&meta) != nhc {
+                continue;
+            }
+        }
+        return Some(EmbeddedZip {
+            start: pos as u64,
+            end,
+            members: Vec::new(),
+            kind: Kind::SevenZ,
+            cd_abs: 0,
+            cd_size: 0,
+            count: 0,
+        });
+    }
+    None
+}
+
+/// 从尾部 EOCD 反推 ZIP 的真实起止；普通 ZIP 返回 None。
+fn zip_from_tail(f: &mut File, size: u64) -> Option<EmbeddedZip> {
     let tail_start = size.saturating_sub(TAIL_SIZE);
     f.seek(SeekFrom::Start(tail_start)).ok()?;
     let mut tail = Vec::new();
@@ -163,7 +292,7 @@ pub fn find_embedded_zip(path: &Path) -> Option<EmbeddedZip> {
         }
 
         // 校验中央目录能顺序读完，顺带收条目名
-        let Some(members) = read_member_names(&mut f, cd_abs, count as usize, cd_size) else {
+        let Some(members) = read_member_names(f, cd_abs, count as usize, cd_size) else {
             continue;
         };
         if start > 0 || end < size {
@@ -171,6 +300,7 @@ pub fn find_embedded_zip(path: &Path) -> Option<EmbeddedZip> {
                 start,
                 end,
                 members,
+                kind: Kind::Zip,
                 cd_abs,
                 cd_size,
                 count,
@@ -424,6 +554,7 @@ pub struct Recovered {
     dir: PathBuf,
     path: PathBuf,
     direct: bool,
+    kind: Kind,
 }
 
 impl Recovered {
@@ -431,9 +562,18 @@ impl Recovered {
         &self.path
     }
 
-    /// true 表示已跳过视频壳、直接解出内层包；false 表示整段 ZIP 临时副本。
+    /// true 表示已跳过视频壳、直接解出内层包；false 表示整段包的临时副本。
     pub fn is_direct(&self) -> bool {
         self.direct
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// 界面提示用：ZIP / 7z
+    pub fn format_label(&self) -> &'static str {
+        self.kind.display()
     }
 }
 
@@ -443,15 +583,16 @@ impl Drop for Recovered {
     }
 }
 
-/// 有内嵌 ZIP 就恢复到 workdir 下的临时目录并返回；普通文件返回 Ok(None)。
-/// 单条内层包直接解出，只有多条目/加密包才复制整段 ZIP。
+/// 有内嵌压缩包就恢复到 workdir 下的临时目录并返回；普通文件返回 Ok(None)。
+/// ZIP 的单条内层包直接解出，只有多条目/加密包才复制整段；7z 一律复制整段
+/// （它没有尾部目录，切片就是最省事的做法）。
 pub fn prepare(
     path: &Path,
     workdir: &Path,
     should_cancel: Option<&dyn Fn() -> bool>,
     on_progress: Option<&dyn Fn(u8)>,
 ) -> crate::Result<Option<Recovered>> {
-    let Some(bounds) = find_embedded_zip(path) else {
+    let Some(bounds) = find_embedded_archive(path) else {
         return Ok(None);
     };
     std::fs::create_dir_all(workdir)?;
@@ -464,12 +605,16 @@ pub fn prepare(
     std::fs::create_dir_all(&dir)?;
 
     // 单条内层包：直接解出内层包，跳过前面的视频壳；多条目或加密包再走整段复制。
-    if let Some(direct) = try_extract_single(path, &bounds, &dir, should_cancel, on_progress) {
-        return Ok(Some(Recovered {
-            dir,
-            path: direct,
-            direct: true,
-        }));
+    // 只有 ZIP 支持这条捷径，7z 的压缩流得整体交给 7z。
+    if bounds.kind == Kind::Zip {
+        if let Some(direct) = try_extract_single(path, &bounds, &dir, should_cancel, on_progress) {
+            return Ok(Some(Recovered {
+                dir,
+                path: direct,
+                direct: true,
+                kind: bounds.kind,
+            }));
+        }
     }
     if let Some(cancel) = should_cancel {
         if cancel() {
@@ -478,7 +623,10 @@ pub fn prepare(
         }
     }
 
-    let recovered = dir.join("payload.zip");
+    let recovered = dir.join(match bounds.kind {
+        Kind::Zip => "payload.zip",
+        Kind::SevenZ => "payload.7z",
+    });
 
     let total = bounds.end - bounds.start;
     let mut copied = 0u64;
@@ -498,7 +646,10 @@ pub fn prepare(
         let want = (8 * 1024 * 1024).min(total - copied) as usize;
         let mut block = vec![0u8; want];
         source.read_exact(&mut block).map_err(|_| {
-            crate::Error::Other("读取内嵌 ZIP 时文件提前结束，源文件可能正在被修改".into())
+            crate::Error::Other(format!(
+                "读取内嵌 {} 时文件提前结束，源文件可能正在被修改",
+                bounds.kind.display()
+            ))
         })?;
         output.write_all(&block)?;
         copied += want as u64;
@@ -511,6 +662,7 @@ pub fn prepare(
         dir,
         path: recovered,
         direct: false,
+        kind: bounds.kind,
     }))
 }
 
@@ -587,7 +739,7 @@ mod tests {
         let dir = temp_dir("plain");
         let p = dir.join("plain.zip");
         std::fs::write(&p, zip_bytes(b"a.txt", b"hi")).unwrap();
-        assert!(find_embedded_zip(&p).is_none());
+        assert!(find_embedded_archive(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -604,7 +756,7 @@ mod tests {
         data.extend_from_slice(b"Rar!\x1a\x07\x00fake tail"); // 干扰尾部
         std::fs::write(&p, &data).unwrap();
 
-        let found = find_embedded_zip(&p).expect("应当识别出内嵌 ZIP");
+        let found = find_embedded_archive(&p).expect("应当识别出内嵌 ZIP");
         assert_eq!(found.start, start);
         assert_eq!(found.end, end);
         assert_eq!(found.members, vec!["secret.txt".to_string()]);
@@ -622,7 +774,7 @@ mod tests {
         let dir = temp_dir("7z");
         let p = dir.join("a.7z");
         std::fs::write(&p, [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0, 0]).unwrap();
-        assert!(find_embedded_zip(&p).is_none());
+        assert!(find_embedded_archive(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -673,7 +825,7 @@ mod tests {
         let data = zip64_with_prefix(b"secret.txt", b"payload", 4096);
         std::fs::write(&p, &data).unwrap();
 
-        let found = find_embedded_zip(&p).expect("应当识别出 ZIP64 内嵌 ZIP");
+        let found = find_embedded_archive(&p).expect("应当识别出 ZIP64 内嵌 ZIP");
         assert_eq!(found.start, 4096);
         assert_eq!(found.end, data.len() as u64);
         assert_eq!(found.members, vec!["secret.txt".to_string()]);
@@ -705,6 +857,65 @@ mod tests {
         assert!(!rec.path().parent().unwrap().join("payload.zip").exists());
         drop(rec);
         let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 拼一个「视频头 + 7z 起始头 + 元数据头」的最小包（元数据头紧跟起始头）
+    fn sevenz_with_prefix(meta: &[u8], prefix: usize) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u64.to_le_bytes()); // NextHeaderOffset
+        body.extend_from_slice(&(meta.len() as u64).to_le_bytes()); // NextHeaderSize
+        body.extend_from_slice(&crc32fast::hash(meta).to_le_bytes()); // NextHeaderCRC
+        let start_crc = crc32fast::hash(&body);
+
+        let mut sh = Vec::new();
+        sh.extend_from_slice(&SEVENZ);
+        sh.extend_from_slice(&[0x00, 0x04]); // 版本 0.4
+        sh.extend_from_slice(&start_crc.to_le_bytes());
+        sh.extend_from_slice(&body);
+        assert_eq!(sh.len(), 32);
+
+        let mut out = vec![0u8; prefix];
+        out.extend_from_slice(&sh);
+        out.extend_from_slice(meta);
+        out
+    }
+
+    #[test]
+    fn embedded_7z_after_video_head_is_found() {
+        let dir = temp_dir("sevenz");
+        let p = dir.join("video.mp4");
+        let meta = vec![0x17u8; 52];
+        let mut data = sevenz_with_prefix(&meta, 36);
+        let end = data.len() as u64;
+        data.extend_from_slice(b"Rar!\x1a\x07\x00fake tail"); // 干扰尾部
+        std::fs::write(&p, &data).unwrap();
+
+        let found = find_embedded_archive(&p).expect("应当识别出内嵌 7z");
+        assert_eq!(found.kind, Kind::SevenZ);
+        assert_eq!(found.start, 36);
+        assert_eq!(found.end, end);
+        assert!(found.members.is_empty());
+
+        let work = temp_dir("sevenz_work");
+        let rec = prepare(&p, &work, None, None).unwrap().expect("应当恢复");
+        assert_eq!(rec.path().file_name().unwrap(), "payload.7z");
+        assert_eq!(rec.format_label(), "7z");
+        assert_eq!(
+            std::fs::read(rec.path()).unwrap(),
+            data[36..end as usize].to_vec()
+        );
+        drop(rec);
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_7z_is_not_treated_as_embedded() {
+        let dir = temp_dir("sevenz_bare");
+        let p = dir.join("a.7z");
+        std::fs::write(&p, sevenz_with_prefix(&vec![0x17u8; 52], 0)).unwrap();
+        assert!(find_embedded_archive(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

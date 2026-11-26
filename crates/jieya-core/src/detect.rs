@@ -163,11 +163,12 @@ fn sniff(path: &Path) -> (u64, String) {
     (size, String::new())
 }
 
-/// 视频载体中的内嵌 zip（真正的尾部 EOCD 扫描在 embedded.rs）
-pub fn find_embedded_zip(path: &Path) -> Option<EmbeddedZipInfo> {
-    crate::embedded::find_embedded_zip(path).map(|z| EmbeddedZipInfo {
+/// 视频载体中的内嵌压缩包（ZIP / 7z，真正的边界推导在 embedded.rs）
+pub fn find_embedded_archive(path: &Path) -> Option<EmbeddedZipInfo> {
+    crate::embedded::find_embedded_archive(path).map(|z| EmbeddedZipInfo {
         start: z.start,
         end: z.end,
+        kind: z.kind.label().to_string(),
     })
 }
 
@@ -175,13 +176,15 @@ pub fn find_embedded_zip(path: &Path) -> Option<EmbeddedZipInfo> {
 pub struct EmbeddedZipInfo {
     pub start: u64,
     pub end: u64,
+    /// "zip" / "7z"，与 `sniff` 的类型名一致
+    pub kind: String,
 }
 
 pub fn sniff_format(path: &Path) -> String {
     let ext = ext_lower(path);
     if VIDEO_EXTS.contains(&ext.as_str()) {
-        if find_embedded_zip(path).is_some() {
-            return "zip".to_string();
+        if let Some(z) = find_embedded_archive(path) {
+            return z.kind;
         }
         return sniff(path).1;
     }
@@ -194,12 +197,12 @@ pub fn sniff_format(path: &Path) -> String {
 pub fn looks_like_archive(path: &Path) -> bool {
     let ext = ext_lower(path);
     if VIDEO_EXTS.contains(&ext.as_str()) {
-        return find_embedded_zip(path).is_some() || !sniff(path).1.is_empty();
+        return find_embedded_archive(path).is_some() || !sniff(path).1.is_empty();
     }
     if NOT_ARCHIVE_EXTS.contains(&ext.as_str()) {
         return false;
     }
-    !sniff(path).1.is_empty() || find_embedded_zip(path).is_some()
+    !sniff(path).1.is_empty() || find_embedded_archive(path).is_some()
 }
 
 /// 候选输入：目录递归展开，压缩包先按 magic 判定

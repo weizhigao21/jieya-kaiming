@@ -231,8 +231,8 @@ impl Pipeline {
             // 否则 7z 只看到孤零零的首卷，报「不可预料的档案文件末端」。
             let joined = self.join_sibling_volumes(&task, &report.tasks);
 
-            // 0. 视频/SFX 里内嵌的 ZIP：把 [start, end) 复制出来当真正的包，
-            //    否则 7z 会对着 "mp4 头 + zip + 假尾部" 认错格式。
+            // 0. 视频/SFX 里内嵌的压缩包（ZIP / 7z）：把 [start, end) 复制出来当真正的包，
+            //    否则 7z 会对着 "mp4 头 + 包体 + 假尾部" 认错格式。
             let progress = |pct: u8| {
                 on_event(Event::Phase {
                     task_id: task.id,
@@ -240,7 +240,7 @@ impl Pipeline {
                 })
             };
             let mut recovered: Option<crate::embedded::Recovered> = None;
-            // 视频内嵌 ZIP 的临时副本优先放在目标盘（跨盘时不会把几个 G 塞进 C 盘），
+            // 内嵌包的临时副本优先放在目标盘（跨盘时不会把几个 G 塞进 C 盘），
             // 用完即删；普通压缩包走不到这里，直接写目标目录。
             let temp_root = {
                 let anchor = self
@@ -265,7 +265,10 @@ impl Pipeline {
                         message: if direct {
                             "已跳过视频头，直接解出内嵌包".into()
                         } else {
-                            "已识别视频内嵌 ZIP，正在按真实边界解压".into()
+                            format!(
+                                "已识别视频内嵌 {}，正在按真实边界解压",
+                                r.format_label()
+                            )
                         },
                     });
                     recovered = Some(r);
@@ -275,7 +278,7 @@ impl Pipeline {
                 Err(_) => task.archive.clone(),
             };
 
-            // 视频没有内嵌 ZIP、或选了图片/文档这类不可能是包的文件时，
+            // 视频没有内嵌包、或选了图片/文档这类不可能是包的文件时，
             // 不再把它丢给 7z 整文件扫描：19 GB 的视频会扫很久，最后只回一堆 7z 噪声。
             let ext = actual
                 .extension()
@@ -286,7 +289,7 @@ impl Pipeline {
                 && (VIDEO_EXTS.contains(&ext.as_str()) || NOT_ARCHIVE_EXTS.contains(&ext.as_str()))
             {
                 let reason = if VIDEO_EXTS.contains(&ext.as_str()) {
-                    "这不是压缩包：视频中没有检测到内嵌 ZIP".to_string()
+                    "这不是压缩包：视频中没有检测到内嵌压缩包（ZIP / 7z）".to_string()
                 } else {
                     "这不是压缩包".to_string()
                 };
@@ -1043,7 +1046,7 @@ impl Pipeline {
             if COMPOUND_ZIP_EXTS.contains(&ext.as_str()) {
                 continue;
             }
-            if VIDEO_EXTS.contains(&ext.as_str()) && detect::find_embedded_zip(&path).is_none() {
+            if VIDEO_EXTS.contains(&ext.as_str()) && detect::find_embedded_archive(&path).is_none() {
                 continue;
             }
             if probe::is_non_first_volume(&path) {
