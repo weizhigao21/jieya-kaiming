@@ -3,8 +3,13 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
+/// 产物目录名里要剥掉的压缩后缀（不在这里的会被当成名字的一部分）
+///
+/// 只放单段后缀：`a.tar.gz` 由剥两轮完成（先 .gz 再 .tar），不需要多段条目。
 pub const DEFAULT_ARCHIVE_EXTS: &[&str] = &[
-    ".zip", ".rar", ".7z", ".cbz", ".cbr", ".tar", ".gz", ".bz2", ".xz", ".cab", ".iso", ".001",
+    ".zip", ".zipx", ".rar", ".7z", ".cbz", ".cbr", ".tar", ".gz", ".bz2", ".xz", ".zst", ".z",
+    ".cab", ".iso", ".wim", ".swm", ".esd", ".tgz", ".tbz2", ".txz", ".tzst", ".arj", ".lzh",
+    ".lha", ".xar", ".cpio", ".ar", ".deb", ".rpm", ".pmd", ".001",
 ];
 
 const GIB: u64 = 1024 * 1024 * 1024;

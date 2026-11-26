@@ -2,19 +2,40 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// (偏移, magic, 类型名)，与 Python 版 _MAGIC_HEADERS 一致
+/// (偏移, magic, 类型名)，覆盖 7-Zip 能打开的全部压缩/封装格式。
+///
+/// 只做文件头定长匹配，不猜测：像 lzma 这种没有固定魔数的格式交给 7z 的探测，
+/// 不在这里硬认，免得把普通文件判成压缩包。
 const MAGIC_HEADERS: &[(u64, &[u8], &str)] = &[
     (0, b"PK\x03\x04", "zip"),
     (0, b"PK\x05\x06", "zip"),
     (0, b"PK\x07\x08", "zip"),
-    (0, b"Rar!\x1a\x07", "rar"),
+    (0, b"Rar!\x1a\x07\x01\x00", "rar5"),
+    (0, b"Rar!\x1a\x07\x00", "rar"),
     (0, b"7z\xbc\xaf\x27\x1c", "7z"),
-    (0, b"\x1f\x8b", "gzip"),
+    (0, b"\x1f\x8b\x08", "gzip"),
     (0, b"BZh", "bzip2"),
     (0, b"\xfd7zXZ\x00", "xz"),
-    (0, b"MSCF", "cab"),
+    (0, b"\x28\xb5\x2f\xfd", "zstd"),
+    (0, b"\x1f\x9d", "compress"), // Unix compress(.Z)
+    (0, b"MSCF\x00\x00\x00\x00", "cab"),
     (0, b"MSWIM\x00\x00\x00", "wim"),
     (0, b"WLPWM\x00\x00\x00", "wim"),
+    (0, b"!<arch>\n", "ar"), // .a / .deb / .lib
+    (0, b"\x60\xea", "arj"),
+    (0, b"\xed\xab\xee\xdb", "rpm"),
+    (0, b"xar!\x00", "xar"),
+    (0, b"hsqs", "squashfs"),
+    (0, b"sqsh", "squashfs"),
+    (0, b"shsq", "squashfs"),
+    (0, b"qshs", "squashfs"),
+    (0, b"070701", "cpio"),
+    (0, b"070702", "cpio"),
+    (0, b"\xc7\x71", "cpio"),
+    (0, b"\x71\xc7", "cpio"),
+    (0, b"SZDD\x88\xf0\x27\x33", "mslz"),
+    (0, b"\x8f\xaf\xac\x84", "pmd"),
+    (2, b"-lh", "lzh"), // .lzh / .lha，头部从偏移 2 开始
     (257, b"ustar", "tar"),
 ];
 
@@ -220,4 +241,54 @@ pub fn collect_inputs(inputs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(tag: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jieya_detect_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("blob.bin");
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn every_magic_header_is_recognised() {
+        for (offset, magic, name) in MAGIC_HEADERS {
+            let mut data = vec![0x42u8; 4096];
+            let start = *offset as usize;
+            data[start..start + magic.len()].copy_from_slice(magic);
+            let p = temp_file(name, &data);
+            assert_eq!(sniff_format(&p), *name, "magic {name} 应当被认出来");
+            assert!(looks_like_archive(&p), "{name} 应当算压缩包");
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn plain_text_is_not_an_archive() {
+        let p = temp_file("text", b"just some text, nothing binary here");
+        assert!(sniff_format(&p).is_empty());
+        assert!(!looks_like_archive(&p));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn known_non_archive_extensions_short_circuit() {
+        let dir = std::env::temp_dir().join(format!("jieya_detect_ext_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("photo.jpg");
+        std::fs::write(&p, [0u8; 32]).unwrap();
+        assert!(!looks_like_archive(&p));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

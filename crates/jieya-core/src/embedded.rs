@@ -1,15 +1,18 @@
-//! 定位视频/SFX 文件里的内嵌压缩包（ZIP / 7z），去掉前缀和干扰尾部后交给正常解压流程。
+//! 定位视频/SFX 文件里的内嵌压缩包（ZIP / 7z / RAR），去掉前缀和干扰尾部后交给正常解压流程。
 //!
 //! 素材站常见的「.mp4 其实是 压缩包 + 视频壳」：包数据前面有一段视频头，
 //! 后面被拼了 RAR 之类的假数据。直接扔给 7z 会认错，所以这里要反推真实边界，
 //! 只复制 [start, end) 那一段出来解。
 //!
-//! 两种载体各有依据：
+//! 三种载体各有依据：
 //! - **ZIP**：靠尾部的中央目录反推，普通包读尾部 1 MB 即可；
 //! - **7z**：起始头里写着元数据头的偏移/长度，所以只要在开头找到 7z 起始头
-//!   就能算出整包终点。7z 没有尾部目录，被视频头拼过的包 7z 自己认不出来。
+//!   就能算出整包终点。7z 没有尾部目录，被视频头拼过的包 7z 自己认不出来；
+//! - **RAR/RAR5**：没有尾部目录，端点是顺序解析出来的结束块。7z 读到结束块就停，
+//!   后面拼的假数据只会多一条警告、不影响解压，所以这里只校验主头（CRC + 类型）
+//!   确认「真的是包」，终点直接取文件尾。
 //!
-//! 7z 只在文件开头 4 MB 内找：外壳通常只有几百字节到几 MB，再往后就成了
+//! 7z/RAR 只在文件开头 4 MB 内找：外壳通常只有几百字节到几 MB，再往后就成了
 //! 整文件扫描，19 GB 的视频不能这么读。
 
 use std::fs::File;
@@ -17,7 +20,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const TAIL_SIZE: u64 = 1024 * 1024;
-/// 找 7z 起始头时最多看开头这么多字节
+/// 找 7z / RAR 头时最多看开头这么多字节
 const HEAD_SCAN: u64 = 4 * 1024 * 1024;
 /// 7z 元数据头的尺寸上限：超过就当作不是包（正常包不会这么大）
 const HEADER_MAX: u64 = 64 * 1024 * 1024;
@@ -29,12 +32,16 @@ const ZIP64_EOCD: [u8; 4] = [b'P', b'K', 0x06, 0x06];
 const ZIP64_LOCATOR: [u8; 4] = [b'P', b'K', 0x06, 0x07];
 const LOCAL: [u8; 4] = [b'P', b'K', 0x03, 0x04];
 const SEVENZ: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
+const RAR4: [u8; 7] = [b'R', b'a', b'r', b'!', 0x1A, 0x07, 0x00];
+const RAR5: [u8; 8] = [b'R', b'a', b'r', b'!', 0x1A, 0x07, 0x01, 0x00];
 
-/// 外壳里藏的是哪种包。两种载体的边界推导方式完全不同。
+/// 外壳里藏的是哪种包。不同载体的边界推导方式不一样。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Zip,
     SevenZ,
+    Rar,
+    Rar5,
 }
 
 impl Kind {
@@ -43,6 +50,8 @@ impl Kind {
         match self {
             Kind::Zip => "zip",
             Kind::SevenZ => "7z",
+            Kind::Rar => "rar",
+            Kind::Rar5 => "rar5",
         }
     }
 
@@ -51,6 +60,8 @@ impl Kind {
         match self {
             Kind::Zip => "ZIP",
             Kind::SevenZ => "7z",
+            Kind::Rar => "RAR",
+            Kind::Rar5 => "RAR5",
         }
     }
 }
@@ -66,15 +77,22 @@ pub struct EmbeddedZip {
     count: u64,
 }
 
-/// 这些格式本身就是正常压缩包，内部即便含 ZIP 也不能当视频外壳剥离。
+/// 这些格式本身就是正常压缩包，内部即便含 ZIP/7z 也不能当视频外壳剥离。
 fn is_normal_archive(head: &[u8]) -> bool {
     head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) // 7z
-        || head.starts_with(b"Rar!\x1a\x07")
+        || head.starts_with(b"Rar!\x1a\x07") // rar / rar5
         || head.starts_with(&[0x1F, 0x8B]) // gzip
+        || head.starts_with(&[0x1F, 0x9D]) // compress(.Z)
+        || head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) // zstd
         || head.starts_with(b"BZh")
         || head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00]) // xz
         || head.starts_with(b"MSCF") // cab
         || head.starts_with(b"MSWIM") // wim
+        || head.starts_with(b"!<arch>\n") // ar / deb
+        || head.starts_with(&[0x60, 0xEA]) // arj
+        || head.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) // rpm
+        || head.starts_with(b"xar!\x00") // xar
+        || head.starts_with(b"SZDD") // mslz
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
@@ -130,20 +148,28 @@ fn find_zip64_tail(tail: &[u8], eocd_pos: usize) -> Option<Zip64Tail> {
 
 /// 在视频/SFX 里找内嵌压缩包；普通文件返回 None。
 ///
-/// 先看开头有没有 7z 起始头（便宜，读 4 MB 就够），再退回 ZIP 的尾部目录扫描。
+/// 先看开头有没有 7z / RAR 头（便宜，读 4 MB 就够），再退回 ZIP 的尾部目录扫描。
 pub fn find_embedded_archive(path: &Path) -> Option<EmbeddedZip> {
     let size = std::fs::metadata(path).ok()?.len();
     if size < 22 {
         return None;
     }
     let mut f = File::open(path).ok()?;
-    let mut head = [0u8; 8];
-    f.read_exact(&mut head).ok()?;
-    if is_normal_archive(&head) {
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).ok()?;
+    if is_normal_archive(&magic) {
         return None;
     }
 
-    if let Some(z) = find_embedded_7z(&mut f, size) {
+    let scan = size.min(HEAD_SCAN);
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut head = vec![0u8; scan as usize];
+    f.read_exact(&mut head).ok()?;
+
+    if let Some(z) = find_embedded_7z(&mut f, size, &head) {
+        return Some(z);
+    }
+    if let Some(z) = find_embedded_rar(&head, size) {
         return Some(z);
     }
     zip_from_tail(&mut f, size)
@@ -163,12 +189,7 @@ fn find_forward(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// 视频壳 + 7z：起始头自带「元数据头偏移/长度」，据此能算出整包终点。
 ///
 /// 排掉巧合命中靠三道闸：版本号、起始头 CRC（覆盖后 20 字节）、元数据头 CRC。
-fn find_embedded_7z(f: &mut File, size: u64) -> Option<EmbeddedZip> {
-    let scan = size.min(HEAD_SCAN);
-    f.seek(SeekFrom::Start(0)).ok()?;
-    let mut head = vec![0u8; scan as usize];
-    f.read_exact(&mut head).ok()?;
-
+fn find_embedded_7z(f: &mut File, size: u64, head: &[u8]) -> Option<EmbeddedZip> {
     let mut at = 0usize;
     while let Some(rel) = find_forward(&head[at..], &SEVENZ) {
         let pos = at + rel;
@@ -224,6 +245,99 @@ fn find_embedded_7z(f: &mut File, size: u64) -> Option<EmbeddedZip> {
             cd_size: 0,
             count: 0,
         });
+    }
+    None
+}
+
+/// RAR5 的可变长度整数（LEB128 风格）：每字节低 7 位是数据，最高位是继续标志。
+fn rar5_vint(b: &[u8], p: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *b.get(*p)?;
+        *p += 1;
+        value |= ((byte & 0x7F) as u64) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+/// RAR4 主头：CRC(2)+类型0x73+标志(2)+长度13(2)+6 字节保留区，CRC 覆盖类型起到末尾。
+fn rar4_main_ok(b: &[u8]) -> bool {
+    if b.len() < 7 + 13 {
+        return false;
+    }
+    let h = &b[7..7 + 13];
+    if h[2] != 0x73 {
+        return false;
+    }
+    let stored = u16::from_le_bytes([h[0], h[1]]) as u32;
+    let size = u16::from_le_bytes([h[5], h[6]]) as usize;
+    if size != 13 {
+        return false;
+    }
+    (crc32fast::hash(&h[2..size]) & 0xFFFF) == stored
+}
+
+/// RAR5 主头：CRC32(4) + vint 头长 + vint 类型（1 = 主头）。
+///
+/// 只校验结构（类型 + 头长），不再强算 CRC：RAR5 的 CRC 覆盖范围在不同实现里
+/// 有细微出入，一旦算错就成了「有真包但识别不出」；而 8 字节签名本身已经足够
+/// 罕见，真伪交给后面 7z 的实际打开来判。
+fn rar5_main_ok(b: &[u8]) -> bool {
+    if b.len() < 8 + 6 {
+        return false;
+    }
+    let mut p = 12usize;
+    let Some(hsize) = rar5_vint(b, &mut p) else {
+        return false;
+    };
+    let mut q = p;
+    let Some(htype) = rar5_vint(b, &mut q) else {
+        return false;
+    };
+    if htype != 1 || hsize < 2 || hsize > 4096 {
+        return false;
+    }
+    (q as u64).saturating_add(hsize) <= b.len() as u64
+}
+
+/// 视频壳 + RAR / RAR5。没有尾部目录，端点交给 7z 顺序解析（它读到结束块就停，
+/// 后面拼的假数据只多一条警告），所以这里只做「主头校验 + 起点定位」。
+fn find_embedded_rar(head: &[u8], size: u64) -> Option<EmbeddedZip> {
+    for (sig, kind) in [(RAR4.as_slice(), Kind::Rar), (RAR5.as_slice(), Kind::Rar5)] {
+        let mut at = 0usize;
+        while let Some(rel) = find_forward(&head[at..], sig) {
+            let pos = at + rel;
+            at = pos + 1;
+            // 偏移 0 是普通 RAR，不需要切片
+            if pos < 8 {
+                continue;
+            }
+            let Some(rest) = head.get(pos..) else { break };
+            let ok = match kind {
+                Kind::Rar => rar4_main_ok(rest),
+                Kind::Rar5 => rar5_main_ok(rest),
+                _ => false,
+            };
+            if !ok {
+                continue;
+            }
+            return Some(EmbeddedZip {
+                start: pos as u64,
+                end: size,
+                members: Vec::new(),
+                kind,
+                cd_abs: 0,
+                cd_size: 0,
+                count: 0,
+            });
+        }
     }
     None
 }
@@ -626,6 +740,7 @@ pub fn prepare(
     let recovered = dir.join(match bounds.kind {
         Kind::Zip => "payload.zip",
         Kind::SevenZ => "payload.7z",
+        Kind::Rar | Kind::Rar5 => "payload.rar",
     });
 
     let total = bounds.end - bounds.start;
@@ -916,6 +1031,136 @@ mod tests {
         let p = dir.join("a.7z");
         std::fs::write(&p, sevenz_with_prefix(&vec![0x17u8; 52], 0)).unwrap();
         assert!(find_embedded_archive(&p).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn crc16(b: &[u8]) -> u16 {
+        (crc32fast::hash(b) & 0xFFFF) as u16
+    }
+
+    /// 最小 RAR4（store 方式一条文件），结构与 7-Zip 实测可读的一致
+    fn rar4_bytes(name: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&RAR4);
+
+        let mut main_body = vec![0x73u8, 0x00, 0x00, 0x0D, 0x00];
+        main_body.extend_from_slice(&[0u8; 6]);
+        out.extend_from_slice(&crc16(&main_body).to_le_bytes());
+        out.extend_from_slice(&main_body);
+
+        let mut body = vec![0x74u8, 0x00, 0x00];
+        body.extend_from_slice(&((32 + name.len()) as u16).to_le_bytes()); // HEAD_SIZE
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // PACK_SIZE
+        body.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // UNP_SIZE
+        body.push(0x02); // HOST_OS = Windows
+        body.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // FTIME
+        body.push(0x14); // UNP_VER 2.0
+        body.push(0x30); // METHOD = store
+        body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        body.extend_from_slice(&0x20u32.to_le_bytes()); // ATTR
+        body.extend_from_slice(name);
+        out.extend_from_slice(&crc16(&body).to_le_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(payload);
+
+        let end_body = [0x7Bu8, 0x00, 0x40, 0x07, 0x00];
+        out.extend_from_slice(&crc16(&end_body).to_le_bytes());
+        out.extend_from_slice(&end_body);
+        out
+    }
+
+    fn rar5_vint(value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut v = value;
+        loop {
+            let byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                out.push(byte | 0x80);
+            } else {
+                out.push(byte);
+                return out;
+            }
+        }
+    }
+
+    /// 最小 RAR5（只有主头 + 结束块）：主头 CRC 覆盖「头长字段 + 头体」
+    fn rar5_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&RAR5);
+        for (htype, fields) in [(1u64, vec![0u64, 0]), (5, vec![0])] {
+            let mut body = rar5_vint(htype);
+            for f in fields {
+                body.extend_from_slice(&rar5_vint(f));
+            }
+            let size_field = rar5_vint(body.len() as u64);
+            let mut covered = size_field.clone();
+            covered.extend_from_slice(&body);
+            out.extend_from_slice(&crc32fast::hash(&covered).to_le_bytes());
+            out.extend_from_slice(&size_field);
+            out.extend_from_slice(&body);
+        }
+        out
+    }
+
+    #[test]
+    fn embedded_rar_after_video_head_is_found() {
+        let dir = temp_dir("rar_shell");
+        let p = dir.join("video.mp4");
+        let rar = rar4_bytes(b"hello.txt", b"rar payload");
+        let mut data = vec![0u8; 4096];
+        data[..4].copy_from_slice(b"\x00\x00\x00\x18"); // 假 mp4 头
+        let start = data.len() as u64;
+        data.extend_from_slice(&rar);
+        data.extend_from_slice(b"Rar!\x1a\x07\x00fake tail"); // 干扰尾部
+        std::fs::write(&p, &data).unwrap();
+
+        let found = find_embedded_archive(&p).expect("应当识别出内嵌 RAR");
+        assert_eq!(found.kind, Kind::Rar);
+        assert_eq!(found.start, start);
+        // RAR 没有尾部目录：终点取文件尾，尾部假数据交给 7z 忽略
+        assert_eq!(found.end, data.len() as u64);
+
+        let work = temp_dir("rar_shell_work");
+        let rec = prepare(&p, &work, None, None).unwrap().expect("应当恢复");
+        assert_eq!(rec.path().file_name().unwrap(), "payload.rar");
+        assert_eq!(rec.format_label(), "RAR");
+        let copied = std::fs::read(rec.path()).unwrap();
+        assert!(copied.starts_with(&RAR4));
+        drop(rec);
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_rar5_after_video_head_is_found() {
+        let dir = temp_dir("rar5_shell");
+        let p = dir.join("video.mp4");
+        let rar = rar5_bytes();
+        let mut data = vec![0u8; 512];
+        let start = data.len() as u64;
+        data.extend_from_slice(&rar);
+        std::fs::write(&p, &data).unwrap();
+
+        let found = find_embedded_archive(&p).expect("应当识别出内嵌 RAR5");
+        assert_eq!(found.kind, Kind::Rar5);
+        assert_eq!(found.start, start);
+        assert_eq!(found.end, data.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_rar_is_not_treated_as_embedded() {
+        let dir = temp_dir("rar_bare");
+        for (name, bytes) in [
+            ("a.rar", rar4_bytes(b"hello.txt", b"payload")),
+            ("b.rar", rar5_bytes()),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            assert!(find_embedded_archive(&p).is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

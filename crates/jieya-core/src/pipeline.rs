@@ -289,7 +289,7 @@ impl Pipeline {
                 && (VIDEO_EXTS.contains(&ext.as_str()) || NOT_ARCHIVE_EXTS.contains(&ext.as_str()))
             {
                 let reason = if VIDEO_EXTS.contains(&ext.as_str()) {
-                    "这不是压缩包：视频中没有检测到内嵌压缩包（ZIP / 7z）".to_string()
+                    "这不是压缩包：视频中没有检测到内嵌压缩包（ZIP / 7z / RAR）".to_string()
                 } else {
                     "这不是压缩包".to_string()
                 };
