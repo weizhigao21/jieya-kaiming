@@ -142,7 +142,8 @@ pub fn probe_with_password(sz: &SevenZip, archive: &Path, password: &str) -> Res
 /// zip bomb 检查，返回拒绝原因；None 表示通过。
 pub fn check_bomb(info: &ArchiveInfo, cfg: &Config) -> Option<String> {
     const GIB: u64 = 1024 * 1024 * 1024;
-    if info.total_uncompressed > cfg.max_total_uncompressed {
+    // 0 = 不设绝对上限（超大游戏包/素材包很常见），只靠压缩比拦炸弹
+    if cfg.max_total_uncompressed > 0 && info.total_uncompressed > cfg.max_total_uncompressed {
         return Some(format!(
             "疑似 zip bomb：解压后总大小 {:.1} GiB 超过上限 {:.1} GiB",
             info.total_uncompressed as f64 / GIB as f64,

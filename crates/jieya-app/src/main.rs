@@ -12,7 +12,7 @@ use jieya_core::{cleanup, name_repair, Config, Event, Pipeline, SevenZip, TaskSt
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::ipc::Channel;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 
 struct AppState {
     cfg: Mutex<Config>,
@@ -24,6 +24,8 @@ struct AppState {
     pick_dir_on_start: bool,
     /// 右键带路径启动：走小窗进度模式，完成后自动关
     quick_mode: bool,
+    /// 第二个实例转发进来的参数：(路径, 是否要先选目录)
+    external: Mutex<Option<(Vec<String>, bool)>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,7 +91,7 @@ fn load_settings() -> (Config, Settings) {
             workdir: std::env::temp_dir().join("jieya_workspace"),
             vault_path: Vault::default_path(),
             max_depth: 5,
-            max_total_uncompressed: 50 * 1024 * 1024 * 1024,
+            max_total_uncompressed: 0,
             max_compression_ratio: 1000.0,
             ratio_floor_bytes: 1024 * 1024 * 1024,
             max_password_attempts: 20,
@@ -248,8 +250,10 @@ fn pick_inputs(folder: bool) -> Vec<String> {
 }
 
 #[tauri::command]
-fn pick_folder() -> Option<String> {
+fn pick_folder(window: tauri::WebviewWindow) -> Option<String> {
+    // 带上父窗口：无主的系统对话框在 Windows 上要先抢焦点，弹出要慢半秒
     rfd::FileDialog::new()
+        .set_parent(&window)
         .pick_folder()
         .map(|p| p.to_string_lossy().to_string())
 }
@@ -486,6 +490,13 @@ fn startup_quick(state: State<'_, AppState>) -> bool {
     state.quick_mode
 }
 
+/// 取走第二个实例转发进来的参数（取一次就清空，避免重复处理）
+#[tauri::command]
+fn take_external(state: State<'_, AppState>) -> Option<Value> {
+    let (paths, pick) = state.external.lock().ok()?.take()?;
+    Some(json!({ "paths": paths, "pick": pick }))
+}
+
 #[tauri::command]
 fn win_minimize(window: tauri::WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
@@ -628,6 +639,28 @@ fn main() {
     let quick_mode = !initial_paths.is_empty();
 
     tauri::Builder::default()
+        // 单实例必须第一个注册：右键菜单每次都新起一个进程，冷启动 + 新建 WebView
+        // 要 1 秒以上，用户会明显等；已有进程时直接把参数转过去，几乎没有延迟。
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            let pick = argv.iter().any(|a| a == "--pick-dir");
+            let paths: Vec<String> = argv
+                .into_iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-'))
+                .filter(|a| Path::new(a).exists())
+                .collect();
+            if let Some(state) = app.try_state::<AppState>() {
+                if let Ok(mut slot) = state.external.lock() {
+                    *slot = Some((paths, pick));
+                }
+            }
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+            let _ = app.emit("external-args", ());
+        }))
         .manage(AppState {
             cfg: Mutex::new(cfg),
             running: Arc::new(AtomicBool::new(false)),
@@ -635,6 +668,7 @@ fn main() {
             initial_paths,
             pick_dir_on_start,
             quick_mode,
+            external: Mutex::new(None),
         })
         .setup(move |app| {
             // 旧版菜单同时注册在文件夹和空白处；现在只保留「文件」右键，
@@ -678,6 +712,7 @@ fn main() {
             startup_paths,
             startup_pick_dir,
             startup_quick,
+            take_external,
             show_window,
             enter_quick,
             win_minimize,

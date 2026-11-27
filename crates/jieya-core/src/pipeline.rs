@@ -231,8 +231,25 @@ impl Pipeline {
             // 否则 7z 只看到孤零零的首卷，报「不可预料的档案文件末端」。
             let joined = self.join_sibling_volumes(&task, &report.tasks);
 
-            // 0. 视频/SFX 里内嵌的压缩包（ZIP / 7z）：把 [start, end) 复制出来当真正的包，
-            //    否则 7z 会对着 "mp4 头 + 包体 + 假尾部" 认错格式。
+            let ext = actual_ext(&task.archive);
+            let is_video = VIDEO_EXTS.contains(&ext.as_str());
+            let is_non_archive = NOT_ARCHIVE_EXTS.contains(&ext.as_str());
+
+            // 0a. 先直连探测：7z 自己能打开的（自解压 SFX `.part01.exe`、分卷首卷 `.exe`）
+            //     就不要切片。切出来只剩孤零零的一卷，7z 反而报「不可预料的档案文件末端」，
+            //     而且几个 G 的临时副本纯属白拷贝。
+            let mut direct_info: Option<crate::models::ArchiveInfo> = None;
+            if !is_video && !is_non_archive {
+                if let Ok(info) = probe::probe(&self.sz, &task.archive) {
+                    direct_info = Some(info);
+                }
+                if direct_info.is_some() {
+                    // 直连可读：卷已经够 7z 自己处理，不需要动
+                }
+            }
+
+            // 0b. 视频/SFX 里内嵌的压缩包（ZIP / 7z / RAR）：把 [start, end) 复制出来当真正的包，
+            //     否则 7z 会对着 "mp4 头 + 包体 + 假尾部" 认错格式。
             let progress = |pct: u8| {
                 on_event(Event::Phase {
                     task_id: task.id,
@@ -251,44 +268,44 @@ impl Pipeline {
                     .unwrap_or_else(|| self.cfg.workdir.clone());
                 output::staging_root(&self.cfg.workdir, &anchor)
             };
-            let actual: PathBuf = match crate::embedded::prepare(
-                &task.archive,
-                &temp_root,
-                None,
-                Some(&progress),
-            ) {
-                Ok(Some(r)) => {
-                    let direct = r.is_direct();
-                    let path = r.path().to_path_buf();
-                    on_event(Event::Phase {
-                        task_id: task.id,
-                        message: if direct {
-                            "已跳过视频头，直接解出内嵌包".into()
-                        } else {
-                            format!(
-                                "已识别视频内嵌 {}，正在按真实边界解压",
-                                r.format_label()
-                            )
-                        },
-                    });
-                    recovered = Some(r);
-                    path
+            let actual: PathBuf = if direct_info.is_some() {
+                task.archive.clone()
+            } else {
+                match crate::embedded::prepare(
+                    &task.archive,
+                    &temp_root,
+                    None,
+                    Some(&progress),
+                ) {
+                    Ok(Some(r)) => {
+                        let direct = r.is_direct();
+                        let path = r.path().to_path_buf();
+                        on_event(Event::Phase {
+                            task_id: task.id,
+                            message: if direct {
+                                "已跳过视频头，直接解出内嵌包".into()
+                            } else {
+                                format!(
+                                    "已识别视频内嵌 {}，正在按真实边界解压",
+                                    r.format_label()
+                                )
+                            },
+                        });
+                        recovered = Some(r);
+                        path
+                    }
+                    Ok(None) => task.archive.clone(),
+                    Err(_) => task.archive.clone(),
                 }
-                Ok(None) => task.archive.clone(),
-                Err(_) => task.archive.clone(),
             };
 
             // 视频没有内嵌包、或选了图片/文档这类不可能是包的文件时，
             // 不再把它丢给 7z 整文件扫描：19 GB 的视频会扫很久，最后只回一堆 7z 噪声。
-            let ext = actual
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-                .unwrap_or_default();
             if actual == task.archive
                 && !detect::looks_like_archive(&actual)
-                && (VIDEO_EXTS.contains(&ext.as_str()) || NOT_ARCHIVE_EXTS.contains(&ext.as_str()))
+                && (is_video || is_non_archive)
             {
-                let reason = if VIDEO_EXTS.contains(&ext.as_str()) {
+                let reason = if is_video {
                     "这不是压缩包：视频中没有检测到内嵌压缩包（ZIP / 7z / RAR）".to_string()
                 } else {
                     "这不是压缩包".to_string()
@@ -307,7 +324,7 @@ impl Pipeline {
             }
 
             // 1. 探测：拿到格式/大小/加密标记，供界面与 zip bomb 判定
-            match probe::probe(&self.sz, &actual) {
+            match direct_info.take().map(Ok).unwrap_or_else(|| probe::probe(&self.sz, &actual)) {
                 Ok(info) => {
                     on_event(Event::TaskInfo {
                         task_id: task.id,
@@ -1063,6 +1080,13 @@ impl Pipeline {
 fn cleanup(dir: &Path) {
     // 只清空本次尝试写出的目录：这是产物暂存区，不是用户原目录
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 小写扩展名（含点），没有扩展名时返回空串
+fn actual_ext(path: &Path) -> String {
+    path.extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_default()
 }
 
 fn mask_password(pwd: &str) -> String {

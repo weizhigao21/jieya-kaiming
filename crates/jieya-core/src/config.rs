@@ -84,7 +84,9 @@ impl Config {
                 .unwrap_or_else(default_workdir),
             vault_path: crate::vault::Vault::default_path(),
             max_depth: 5,
-            max_total_uncompressed: 50 * GIB,
+            // 0 = 不限制绝对大小：游戏整包动辄上百 G，卡上限只会把正常包判成炸弹。
+            // 真正的炸弹靠下面的压缩比护栏拦（1000:1），不会因为总量放大放宽。
+            max_total_uncompressed: 0,
             max_compression_ratio: 1000.0,
             ratio_floor_bytes: GIB,
             max_password_attempts: 20,

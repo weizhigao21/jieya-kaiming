@@ -881,23 +881,38 @@ function initUi() {
       await revealWindow();
       if (!quickMode) invoke("get_settings").then(applyEnv).catch(() => {});
       if (!paths || !paths.length) return;
-      if (needPick) {
-        const dest = await invoke("pick_folder").catch(() => null);
-        if (!dest) {
-          if (quickMode) {
-            $("#quick-status").textContent = "已取消";
-            showQuickControls();
-          } else {
-            toast("已取消");
-          }
-          return;
-        }
-        start(paths, dest);
-      } else {
-        start(paths);
-      }
+      handleExternal(paths, needPick);
     })
     .catch(async () => { await revealWindow(); });
+
+  // 已有实例在跑时，右键菜单新起的进程会把参数转发到这里，不必再等一次冷启动
+  if (window.__TAURI__.event) {
+    window.__TAURI__.event.listen("external-args", async () => {
+      const ext = await invoke("take_external").catch(() => null);
+      if (!ext || !ext.paths || !ext.paths.length) return;
+      handleExternal(ext.paths, ext.pick);
+    });
+  }
+}
+
+// 处理一批进来的文件（启动参数或第二个实例转发过来的）：先选目录（需要时）再开跑
+async function handleExternal(paths, needPick) {
+  if (busy) { toast("已有任务在跑，等它结束"); return; }
+  if (needPick) {
+    const dest = await invoke("pick_folder").catch(() => null);
+    if (!dest) {
+      if (quickMode) {
+        $("#quick-status").textContent = "已取消";
+        showQuickControls();
+      } else {
+        toast("已取消");
+      }
+      return;
+    }
+    start(paths, dest);
+  } else {
+    start(paths);
+  }
 }
 
 document.addEventListener("DOMContentLoaded", initUi);
