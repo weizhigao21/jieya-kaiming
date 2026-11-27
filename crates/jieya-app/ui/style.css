@@ -871,3 +871,169 @@ body.quick .app {
 .quick-foot .btn {
   height: 28px;
 }
+/* ---------------- 输出目录选择器 ---------------- */
+/* 简洁大气：白底、细线、单列列表、无动画无阴影堆叠 */
+.dirpick {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  color: var(--ink);
+}
+
+.dirpick.hidden { display: none; }
+
+.dp-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.dp-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0.2px;
+}
+
+.dp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px 2px;
+}
+
+.dp-chips:empty { display: none; }
+
+.chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 13px;
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 24px;
+  cursor: pointer;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.chip b {
+  font-weight: 650;
+  color: var(--ink);
+  margin-right: 6px;
+}
+
+.chip:hover b { color: var(--accent); }
+
+.dp-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.dp-path .i {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--ink-3);
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.6;
+}
+
+.dp-crumb {
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-list {
+  flex: 1;
+  overflow: auto;
+  padding: 6px 8px;
+}
+
+.dp-list:focus { outline: none; }
+
+.dp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.dp-row:hover { background: var(--accent-soft); }
+
+.dp-row .i {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.6;
+  color: var(--ink-3);
+}
+
+.dp-row.up { color: var(--ink-2); }
+
+.dp-row.drive { font-weight: 600; }
+
+.dp-empty {
+  padding: 18px 12px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.dp-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.dp-foot input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-family: var(--font-mono);
+}
+
+.dp-foot input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--focus);
+}

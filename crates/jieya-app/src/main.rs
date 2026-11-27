@@ -26,6 +26,8 @@ struct AppState {
     quick_mode: bool,
     /// 第二个实例转发进来的参数：(路径, 是否要先选目录)
     external: Mutex<Option<(Vec<String>, bool)>>,
+    /// 右键「解压到上次目录」带上来的落点
+    start_dest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +260,186 @@ fn pick_folder(window: tauri::WebviewWindow) -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+// ---------------------------------------------------------------------------
+// 输出目录：轻量自绘选择器（只读一层目录，点开即用，不建系统对话框）
+// ---------------------------------------------------------------------------
+
+fn last_dest_file() -> PathBuf {
+    config_path().with_file_name("last_dest.txt")
+}
+
+/// 上次用过的输出目录；目录已经不在了就当没有
+fn read_last_dest() -> Option<PathBuf> {
+    let text = std::fs::read_to_string(last_dest_file()).ok()?;
+    let p = PathBuf::from(text.trim());
+    p.is_dir().then_some(p)
+}
+
+fn save_last_dest(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let f = last_dest_file();
+    if let Some(parent) = f.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
+}
+
+fn drive_roots() -> Vec<PathBuf> {
+    (b'A'..=b'Z')
+        .filter_map(|c| {
+            let root = format!("{}:\\", c as char);
+            std::fs::metadata(&root).ok().map(|_| PathBuf::from(root))
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirItem {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirListing {
+    path: String,
+    parent: Option<String>,
+    items: Vec<DirItem>,
+    roots: Vec<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn list_dirs(path: Option<String>) -> DirListing {
+    let roots = drive_roots();
+    let roots_s: Vec<String> = roots.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    let target = path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(read_last_dest)
+        .unwrap_or_else(|| roots.first().cloned().unwrap_or_else(|| PathBuf::from("C:\\")));
+
+    let mut items: Vec<DirItem> = Vec::new();
+    let mut error = None;
+    match std::fs::read_dir(&target) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                // 系统隐藏目录：没权限读，列出来只会点出错误
+                if name == "$RECYCLE.BIN" || name == "System Volume Information" {
+                    continue;
+                }
+                items.push(DirItem {
+                    name,
+                    path: p.to_string_lossy().to_string(),
+                });
+            }
+            items.sort_by_key(|i| i.name.to_lowercase());
+        }
+        Err(e) => error = Some(format!("读不了这个目录：{e}")),
+    }
+
+    DirListing {
+        path: target.to_string_lossy().to_string(),
+        parent: target
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| !p.is_empty()),
+        items,
+        roots: roots_s,
+        error,
+    }
+}
+
+/// 给界面的一排快捷落点：包所在目录 / 上次目录 / 桌面 / 下载（去重后最多 6 个）
+#[tauri::command]
+fn dest_options(paths: Vec<String>) -> Vec<Value> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = Default::default();
+
+    fn add(
+        label: &str,
+        p: PathBuf,
+        items: &mut Vec<(String, String)>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if !p.is_dir() {
+            return;
+        }
+        let s = p.to_string_lossy().to_string();
+        if !seen.insert(s.clone()) {
+            return;
+        }
+        items.push((label.to_string(), s));
+    }
+
+    if let Some(first) = paths.first() {
+        let p = Path::new(first);
+        let base = if p.is_dir() {
+            Some(p.to_path_buf())
+        } else {
+            p.parent().map(|x| x.to_path_buf())
+        };
+        if let Some(b) = base {
+            add("包所在目录", b, &mut items, &mut seen);
+        }
+    }
+    if let Some(last) = read_last_dest() {
+        add("上次目录", last, &mut items, &mut seen);
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        for (label, sub) in [("桌面", "Desktop"), ("下载", "Downloads")] {
+            add(label, Path::new(&home).join(sub), &mut items, &mut seen);
+        }
+    }
+    for root in drive_roots() {
+        if items.len() >= 6 {
+            break;
+        }
+        let label = format!("{} 盘", root.to_string_lossy().chars().next().unwrap_or('C'));
+        add(&label, root, &mut items, &mut seen);
+    }
+
+    items
+        .into_iter()
+        .map(|(label, path)| json!({ "label": label, "path": path }))
+        .collect()
+}
+
+#[tauri::command]
+fn enter_picker(window: tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .set_min_size(Some(tauri::LogicalSize::new(760.0, 470.0)))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_size(tauri::LogicalSize::new(820.0, 580.0))
+        .map_err(|e| e.to_string())?;
+    window.set_resizable(true).map_err(|e| e.to_string())?;
+    let _ = window.center();
+    Ok(())
+}
+
+#[tauri::command]
+fn exit_picker(window: tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .set_min_size(Some(tauri::LogicalSize::new(520.0, 280.0)))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_size(tauri::LogicalSize::new(600.0, 310.0))
+        .map_err(|e| e.to_string())?;
+    window.set_resizable(false).map_err(|e| e.to_string())?;
+    let _ = window.center();
+    Ok(())
+}
+
 #[tauri::command]
 fn pick_save(default_name: String) -> Option<String> {
     rfd::FileDialog::new()
@@ -321,6 +503,11 @@ fn start_extract(
         .map_err(|e| e.to_string())?
         .clone();
     let running = state.running.clone();
+
+    // 记住这次落点，右键「解压到上次目录」下次才有东西可用
+    if let Some(dest) = destination.as_deref() {
+        save_last_dest(Path::new(dest));
+    }
 
     std::thread::spawn(move || {
         let mut pipeline = Pipeline::new(cfg);
@@ -490,6 +677,12 @@ fn startup_quick(state: State<'_, AppState>) -> bool {
     state.quick_mode
 }
 
+/// 右键「解压到上次目录」进来时，直接给出落点（没记录过则为 None，前端退回到选目录）
+#[tauri::command]
+fn startup_dest(state: State<'_, AppState>) -> Option<String> {
+    state.start_dest.clone()
+}
+
 /// 取走第二个实例转发进来的参数（取一次就清空，避免重复处理）
 #[tauri::command]
 fn take_external(state: State<'_, AppState>) -> Option<Value> {
@@ -578,8 +771,10 @@ fn install_menu() -> Result<String, String> {
         let _ = reg(&["delete", key, "/f"]);
     }
     for (key, arg) in [(MENU_FILE_KEY, "%1")] {
-        // 旧的单条命令值要删掉，否则菜单不会展开成子菜单
+        // 旧的单条命令值要删掉，否则菜单不会展开成子菜单；
+        // 整棵 shell 子树一起清，免得旧版本留下的条目混在新菜单里
         let _ = reg(&["delete", &format!("{key}\\command"), "/f"]);
+        let _ = reg(&["delete", &format!("{key}\\shell"), "/f"]);
         reg(&["add", key, "/v", "MUIVerb", "/d", "解压开镜", "/f"])?;
         reg(&["add", key, "/v", "SubCommands", "/d", "", "/f"])?;
         reg(&["add", key, "/v", "Icon", "/d", &exe, "/f"])?;
@@ -588,9 +783,14 @@ fn install_menu() -> Result<String, String> {
         reg(&["add", &here, "/ve", "/d", "解压到当前目录", "/f"])?;
         reg(&["add", &format!("{here}\\command"), "/ve", "/d", &format!("\"{exe}\" \"{arg}\""), "/f"])?;
 
-        let pick = format!("{key}\\shell\\02pick");
-        reg(&["add", &pick, "/ve", "/d", "解压到指定目录…", "/f"])?;
+        let pick = format!("{key}\\shell\\03pick");
+        reg(&["add", &pick, "/ve", "/d", "选择目录解压…", "/f"])?;
         reg(&["add", &format!("{pick}\\command"), "/ve", "/d", &format!("\"{exe}\" --pick-dir \"{arg}\""), "/f"])?;
+
+        // 「解压到上次目录」：点开就开始，连对话框都不用等
+        let last = format!("{key}\\shell\\02last");
+        reg(&["add", &last, "/ve", "/d", "解压到上次目录", "/f"])?;
+        reg(&["add", &format!("{last}\\command"), "/ve", "/d", &format!("\"{exe}\" --last-dir \"{arg}\""), "/f"])?;
     }
     Ok("已添加右键菜单（仅对文件生效）".into())
 }
@@ -601,6 +801,28 @@ fn remove_menu() -> Result<String, String> {
         let _ = reg(&["delete", key, "/f"]);
     }
     Ok("已移除右键菜单".into())
+}
+
+/// 前端把异常写到这个文件，出问题时能对着看，不用开 DevTools
+#[tauri::command]
+fn js_note(message: String) {
+    let f = config_path().with_file_name("ui.log");
+    if let Some(parent) = f.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&f) {
+        if meta.len() > 512 * 1024 {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{now}] {message}");
+    }
 }
 
 #[tauri::command]
@@ -630,7 +852,15 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let pick_dir_on_start = args.iter().any(|a| a == "--pick-dir");
+    let pick_flag = args.iter().any(|a| a == "--pick-dir");
+    let last_flag = args.iter().any(|a| a == "--last-dir");
+    let start_dest = if last_flag {
+        read_last_dest().map(|p| p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    // 「解压到上次目录」但还没记录过落点：退回选目录
+    let pick_dir_on_start = pick_flag || (last_flag && start_dest.is_none());
     let initial_paths: Vec<String> = args
         .into_iter()
         .filter(|a| !a.starts_with('-'))
@@ -669,6 +899,7 @@ fn main() {
             pick_dir_on_start,
             quick_mode,
             external: Mutex::new(None),
+            start_dest,
         })
         .setup(move |app| {
             // 旧版菜单同时注册在文件夹和空白处；现在只保留「文件」右键，
@@ -709,10 +940,16 @@ fn main() {
             cleanup_prune,
             encoding_detail,
             reveal,
+            js_note,
             startup_paths,
             startup_pick_dir,
             startup_quick,
+            startup_dest,
             take_external,
+            list_dirs,
+            dest_options,
+            enter_picker,
+            exit_picker,
             show_window,
             enter_quick,
             win_minimize,
@@ -724,4 +961,46 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_dirs_lists_subdirs_sorted_and_roots_nonempty() {
+        let listing = list_dirs(Some("C:\\".into()));
+        assert_eq!(listing.path, "C:\\");
+        assert!(listing.parent.is_none(), "盘根不应该有上级");
+        assert!(!listing.roots.is_empty(), "至少枚举出一个盘符");
+        assert!(listing.error.is_none());
+        let names: Vec<String> = listing.items.iter().map(|i| i.name.to_lowercase()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "目录要按名字排好");
+    }
+
+    #[test]
+    fn list_dirs_bad_path_reports_error_not_panic() {
+        let listing = list_dirs(Some("Z:\\nope-not-here".into()));
+        assert!(listing.error.is_some());
+        assert!(listing.items.is_empty());
+    }
+
+    #[test]
+    fn dest_options_dedupes_and_includes_archive_parent() {
+        let zip = std::env::temp_dir().join("jieya_test_dir").join("a.zip");
+        let _ = std::fs::create_dir_all(zip.parent().unwrap());
+        let _ = std::fs::write(&zip, b"x");
+        let items = dest_options(vec![zip.to_string_lossy().to_string()]);
+        let paths: Vec<String> = items
+            .iter()
+            .map(|v| v["path"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(paths.contains(&zip.parent().unwrap().to_string_lossy().to_string()));
+        let mut uniq = paths.clone();
+        uniq.dedup();
+        assert_eq!(paths, uniq, "候选落点不能重复");
+        assert!(paths.len() <= 6);
+    }
 }

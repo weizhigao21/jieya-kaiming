@@ -1,6 +1,14 @@
 const $ = (sel) => document.querySelector(sel);
 const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args || {});
 
+// 前端异常落一份日志，出问题不用开 DevTools
+window.addEventListener("error", (e) => {
+  invoke("js_note", { message: `${e.message} @ ${e.filename}:${e.lineno}` }).catch(() => {});
+});
+window.addEventListener("unhandledrejection", (e) => {
+  invoke("js_note", { message: `promise: ${e.reason && (e.reason.stack || e.reason)}` }).catch(() => {});
+});
+
 const taskCards = new Map();
 let busy = false;
 let selectedId = null;
@@ -747,7 +755,8 @@ async function initQuick() {
     if (quickOut) invoke("reveal", { path: quickOut }).catch((e) => toast(String(e)));
   };
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && quickMode) closeQuick();
+    // 选择目录的浮层开着时，Esc 只关浮层，别把整个小窗关掉
+    if (e.key === "Escape" && quickMode && $("#dirpick").classList.contains("hidden")) closeQuick();
   });
   $("#quick-pwd").onsubmit = retryQuick;
   // 等窗口缩成小窗再显示，避免先闪出主界面
@@ -863,6 +872,7 @@ function initUi() {
   });
 
   initDragDrop();
+  initDirPicker();
   updateStats();
   updateTaskCount();
   renderDetail(null);
@@ -872,8 +882,13 @@ function initUi() {
 
   // 右键菜单会带路径进来：小窗显示进度，正常完成自动关；
   // 「解压到指定目录」先弹目录选择
-  Promise.all([invoke("startup_paths"), invoke("startup_pick_dir"), invoke("startup_quick")])
-    .then(async ([paths, needPick, quick]) => {
+  Promise.all([
+    invoke("startup_paths"),
+    invoke("startup_pick_dir"),
+    invoke("startup_quick"),
+    invoke("startup_dest").catch(() => null),
+  ])
+    .then(async ([paths, needPick, quick, dest]) => {
       if (quick && paths && paths.length) {
         await initQuick();
         $("#quick-name").textContent = paths.length > 1 ? `${paths.length} 个压缩包` : baseName(paths[0]);
@@ -881,6 +896,11 @@ function initUi() {
       await revealWindow();
       if (!quickMode) invoke("get_settings").then(applyEnv).catch(() => {});
       if (!paths || !paths.length) return;
+      if (dest) {
+        // 右键「解压到上次目录」：直接开跑，不弹任何选择框
+        start(paths, dest);
+        return;
+      }
       handleExternal(paths, needPick);
     })
     .catch(async () => { await revealWindow(); });
@@ -895,24 +915,148 @@ function initUi() {
   }
 }
 
+function initDirPicker() {
+  $("#dp-ok").onclick = () => confirmDir(dpCurrent);
+  $("#dp-cancel").onclick = () => cancelDirPicker();
+  $("#dp-close").onclick = () => cancelDirPicker();
+  $("#dp-sys").onclick = pickWithSystemDialog;
+  $("#dp-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      loadDir($("#dp-input").value.trim());
+    } else if (e.key === "Escape") {
+      cancelDirPicker();
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#dirpick").classList.contains("hidden")) cancelDirPicker();
+  });
+}
+
 // 处理一批进来的文件（启动参数或第二个实例转发过来的）：先选目录（需要时）再开跑
 async function handleExternal(paths, needPick) {
   if (busy) { toast("已有任务在跑，等它结束"); return; }
   if (needPick) {
-    const dest = await invoke("pick_folder").catch(() => null);
-    if (!dest) {
-      if (quickMode) {
-        $("#quick-status").textContent = "已取消";
-        showQuickControls();
-      } else {
-        toast("已取消");
-      }
-      return;
-    }
-    start(paths, dest);
-  } else {
-    start(paths);
+    openDirPicker(paths);
+    return;
   }
+  start(paths);
+}
+
+// ---------------- 输出目录选择器 ----------------
+// 自绘：只读一层目录，点开即用；系统对话框只留「用系统对话框」这个兜底入口
+let dpPaths = [];
+let dpCurrent = "";
+
+async function openDirPicker(paths) {
+  if (busy) { toast("已有任务在跑，等它结束"); return; }
+  dpPaths = paths || [];
+  // 小窗只有 600×310，先撑开；主界面本来够大，不动
+  if (quickMode) await invoke("enter_picker").catch(() => {});
+  $("#dirpick").classList.remove("hidden");
+  const opts = await invoke("dest_options", { paths: dpPaths }).catch(() => []);
+  renderDestChips(opts || []);
+  await loadDir(null);
+  $("#dp-list").scrollTop = 0;
+}
+
+async function hideDirPicker() {
+  $("#dirpick").classList.add("hidden");
+  if (quickMode) await invoke("exit_picker").catch(() => {});
+}
+
+// 取消选目录：小窗不能停在「正在启动…」上干等，给一句明确的状态
+async function cancelDirPicker() {
+  await hideDirPicker();
+  if (quickMode) {
+    $("#quick-status").className = "";
+    $("#quick-status").textContent = "已取消";
+    $("#quick-meta").textContent = "没有开始解压";
+    showQuickControls();
+  }
+}
+
+function renderDestChips(opts) {
+  const box = $("#dp-chips");
+  box.textContent = "";
+  for (const o of opts) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    chip.title = o.path;
+    const label = document.createElement("b");
+    label.textContent = o.label;
+    const tail = document.createElement("span");
+    tail.textContent = shortPath(o.path);
+    chip.append(label, tail);
+    chip.onclick = () => confirmDir(o.path);
+    box.append(chip);
+  }
+  // 只有一个候选时不必让人多点一次
+}
+
+function shortPath(p) {
+  const raw = String(p || "");
+  const parts = raw.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return raw;
+  return parts[0] + "\\…\\" + parts[parts.length - 1];
+}
+
+function dirRow(cls, name, target) {
+  const row = document.createElement("div");
+  row.className = "dp-row " + cls;
+  if (cls === "up") {
+    row.textContent = "↑ " + name;
+  } else {
+    row.innerHTML = '<svg class="i"><use href="#i-folder"/></svg><span></span>';
+    row.querySelector("span").textContent = name;
+  }
+  row.onclick = () => target();
+  return row;
+}
+
+async function loadDir(path) {
+  const listing = await invoke("list_dirs", { path: path || null }).catch(() => null);
+  if (!listing) return;
+  dpCurrent = listing.path || "";
+  $("#dp-crumb").textContent = dpCurrent;
+  $("#dp-input").value = dpCurrent;
+
+  const list = $("#dp-list");
+  list.textContent = "";
+  const frag = document.createDocumentFragment();
+  if (listing.parent) frag.append(dirRow("up", "上一级", () => loadDir(listing.parent)));
+  for (const root of listing.roots || []) {
+    frag.append(dirRow("drive", root, () => loadDir(root)));
+  }
+  for (const item of listing.items || []) {
+    frag.append(dirRow("dir", item.name, () => loadDir(item.path)));
+  }
+  if (listing.error) {
+    const tip = document.createElement("p");
+    tip.className = "dp-empty";
+    tip.textContent = listing.error;
+    frag.append(tip);
+  } else if (!(listing.items || []).length) {
+    const tip = document.createElement("p");
+    tip.className = "dp-empty";
+    tip.textContent = "这个目录下没有子目录";
+    frag.append(tip);
+  }
+  list.append(frag);
+}
+
+async function confirmDir(dir) {
+  if (!dir) return;
+  const paths = dpPaths;
+  await hideDirPicker();
+  start(paths, dir);
+}
+
+async function pickWithSystemDialog() {
+  const dest = await invoke("pick_folder").catch(() => null);
+  await hideDirPicker();
+  if (dest) start(dpPaths, dest);
 }
 
 document.addEventListener("DOMContentLoaded", initUi);

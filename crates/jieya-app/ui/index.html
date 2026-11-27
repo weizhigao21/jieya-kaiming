@@ -241,6 +241,28 @@
     </div>
   </div>
 
+  <!-- 输出目录选择器：自绘，只读一层目录，点开即用（系统对话框只留一个兜底入口） -->
+  <div id="dirpick" class="dirpick hidden" role="dialog" aria-label="选择输出目录">
+    <div class="dp-head">
+      <h3>选择输出目录</h3>
+      <span class="flex"></span>
+      <button id="dp-close" class="icon-btn" title="关闭" aria-label="关闭"><svg class="i"><use href="#i-x"/></svg></button>
+    </div>
+    <div id="dp-chips" class="dp-chips"></div>
+    <div class="dp-path">
+      <svg class="i"><use href="#i-folder"/></svg>
+      <span id="dp-crumb" class="dp-crumb mono">—</span>
+      <span class="flex"></span>
+      <button id="dp-sys" class="link">用系统对话框</button>
+    </div>
+    <div id="dp-list" class="dp-list" tabindex="0"></div>
+    <div class="dp-foot">
+      <input id="dp-input" type="text" placeholder="粘贴路径后回车，可直接跳转" autocomplete="off" />
+      <button id="dp-cancel" class="btn">取消</button>
+      <button id="dp-ok" class="btn primary">解压到这里</button>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
   <section id="quick" class="quick hidden" aria-live="polite">
