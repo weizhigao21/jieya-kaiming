@@ -11,6 +11,7 @@ use crate::models::{Task, TaskStatus};
 use crate::output::{self, OutputMode, OutputPlan};
 use crate::password::{self, build_candidates};
 use crate::probe;
+use crate::rarprobe;
 use crate::sevenzip::SevenZip;
 use crate::store::TaskStore;
 use crate::vault::Vault;
@@ -764,6 +765,81 @@ impl Pipeline {
                         on_event(Event::Phase {
                             task_id: task.id,
                             message: format!("Rust 快筛失败（{msg}），回退 7z"),
+                        });
+                    }
+                }
+            }
+        }
+
+        // RAR 加密包：用进程内 unrar 解首个文件块判定密码，每个候选 5～10 ms。
+        // 走 7z 的话每个候选要付 16～20 ms 的进程创建 + 杀软扫描，再叠一次包头重扫；
+        // 28 个候选实测 470 ms，进程内只留 KDF + 首块 AES，成本能压到 1/10。
+        // 只有 unrar 明确报 BadPassword 才判错，其它异常一律回退 7z 路径。
+        let is_rar = task
+            .info
+            .as_ref()
+            .map(|i| i.format_name.to_ascii_lowercase().contains("rar"))
+            .unwrap_or(false)
+            && task
+                .info
+                .as_ref()
+                .map(|i| i.flag_encrypted || i.needs_password_for_listing)
+                .unwrap_or(false);
+        if is_rar && filter.is_none() && aes_entries.is_none() && attempts.len() > 1 {
+            let mut fast_ok = true;
+            match rarprobe::verify(archive, "") {
+                rarprobe::Probe::Match => {
+                    on_event(Event::Phase {
+                        task_id: task.id,
+                        message: "RAR 进程内快筛：空密码通过".into(),
+                    });
+                    return extract_pwd("");
+                }
+                rarprobe::Probe::Wrong => {}
+                rarprobe::Probe::Unsupported(msg) => {
+                    fast_ok = false;
+                    on_event(Event::Phase {
+                        task_id: task.id,
+                        message: format!("RAR 进程内快筛不支持（{msg}），回退 7z"),
+                    });
+                }
+            }
+
+            if fast_ok {
+                let candidates = &attempts[1..];
+                let threads = probe_threads();
+                on_event(Event::Phase {
+                    task_id: task.id,
+                    message: format!(
+                        "RAR 进程内快筛：{} 个候选，{} 线程",
+                        candidates.len(),
+                        threads
+                    ),
+                });
+                match rarprobe::probe_candidates(archive, candidates, threads) {
+                    rarprobe::Batch::Found(pwd) => {
+                        on_event(Event::Phase {
+                            task_id: task.id,
+                            message: "RAR 快筛命中，开始整包解压".into(),
+                        });
+                        return extract_pwd(&pwd);
+                    }
+                    rarprobe::Batch::AllWrong(tried) => {
+                        cleanup(out_dir);
+                        return Attempt::NeedsPassword {
+                            last_msg: format!("RAR 快筛试了 {tried} 个候选密码，均不正确"),
+                        };
+                    }
+                    rarprobe::Batch::Unsupported(msg) => {
+                        on_event(Event::Phase {
+                            task_id: task.id,
+                            message: format!("RAR 进程内快筛不支持（{msg}），回退 7z"),
+                        });
+                    }
+                    rarprobe::Batch::Failed(msg) => {
+                        on_event(Event::Phase {
+                            task_id: task.id,
+                            message: format!("RAR 进程内快筛失败（{msg}），回退 7z"),
                         });
                     }
                 }

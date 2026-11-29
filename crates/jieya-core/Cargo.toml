@@ -26,3 +26,4 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 scrypt = { version = "0.11", default-features = false }
 sha2 = "0.10"
 getrandom = "0.2"
+unrar = { version = "0.5.8", default-features = false }

@@ -25,6 +25,7 @@ pub mod output;
 pub mod password;
 pub mod pipeline;
 pub mod probe;
+pub mod rarprobe;
 pub mod sevenzip;
 pub mod store;
 pub mod vault;
