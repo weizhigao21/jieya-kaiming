@@ -223,6 +223,7 @@ impl Pipeline {
         while let Some(mut task) = queue.pop_front() {
             task.status = TaskStatus::Probing;
             self.persist_update(&task);
+            let t0 = std::time::Instant::now();
             on_event(Event::TaskStarted {
                 task_id: task.id,
                 archive: task.archive.clone(),
@@ -368,6 +369,7 @@ impl Pipeline {
             }
 
             // 2. 落点决策
+            trace_mark("probe 完成", &t0);
             let parent_out = task
                 .parent_id
                 .and_then(|pid| report.tasks.iter().find(|t| t.id == pid))
@@ -386,7 +388,9 @@ impl Pipeline {
             // 3. 解压（空密码 + 候选密码）
             task.status = TaskStatus::Extracting;
             self.persist_update(&task);
+            trace_mark("落点决策完成", &t0);
             let attempt = self.attempt_extract(&task, &actual, &plan.out_dir, on_event);
+            trace_mark("attempt 返回", &t0);
 
             match attempt {
                 Attempt::Success { password } => {
@@ -402,6 +406,7 @@ impl Pipeline {
                             task.out_dir = Some(final_dir.clone());
                         }
                     }
+                    trace_mark("deliver 完成", &t0);
 
                     let out_dir = task.out_dir.clone().unwrap_or(plan.out_dir.clone());
 
@@ -412,6 +417,7 @@ impl Pipeline {
                         Some(&actual),
                         200_000,
                     );
+                    trace_mark("改名完成", &t0);
                     if repair.renamed > 0 {
                         on_event(Event::NameRepaired {
                             task_id: task.id,
@@ -440,6 +446,8 @@ impl Pipeline {
                             queue.push_back(child);
                         }
                     }
+
+                    trace_mark("内层探测完成", &t0);
 
                     // 内层包是中间产物：解完就把本体删掉，只留内容。
                     // 内嵌 ZIP 是从视频里复制出来的临时副本，原视频绝不能删。
@@ -657,6 +665,8 @@ impl Pipeline {
 
         let filter = zip_crypto::make_filter(archive);
         let aes_entries = zip_crypto::scan(archive);
+        let t_at = std::time::Instant::now();
+        trace_mark("候选组装完成", &t_at);
         let mut last_msg = String::new();
         let mut skipped_by_filter = 0usize;
         let mut index = 0usize;
@@ -671,6 +681,7 @@ impl Pipeline {
             };
             match self.sz.extract(archive, out_dir, pwd, Some(&progress), None) {
                 Ok((code, text)) => {
+                    trace_mark("7z 解压返回", &t_at);
                     let (ok, wrong_pw, msg) = probe::classify_extract(code, &text);
                     if ok {
                         self.record_hit(pwd, &source);
@@ -818,17 +829,20 @@ impl Pipeline {
 
             if fast_ok {
                 let candidates = &attempts[1..];
+                // 前 4 个串行（多数场景第 1～3 个就中），其余才并行；
+                // unrar 有全局状态，并行只有约 2 倍，串行开头更划算。
                 let threads = probe_threads();
                 on_event(Event::Phase {
                     task_id: task.id,
                     message: format!(
-                        "RAR 进程内快筛：{} 个候选，{} 线程",
+                        "RAR 进程内快筛：{} 个候选（前 4 个串行，其余 {} 线程）",
                         candidates.len(),
                         threads
                     ),
                 });
                 match rarprobe::probe_candidates(archive, candidates, threads) {
                     rarprobe::Batch::Found(pwd) => {
+                        trace_mark("候选快筛命中", &t_at);
                         on_event(Event::Phase {
                             task_id: task.id,
                             message: "RAR 快筛命中，开始整包解压".into(),
@@ -1293,8 +1307,21 @@ fn mask_password(pwd: &str) -> String {
     format!("{head}{}", "*".repeat(chars.len() - 2))
 }
 
+fn trace_mark(msg: &str, t0: &std::time::Instant) {
+    if std::env::var_os("JIEYA_TRACE").is_some() {
+        eprintln!("[trace] {:>5} ms  {msg}", t0.elapsed().as_millis());
+    }
+}
+
 /// 候选预筛线程数：KDF 是 CPU 密集型，超过物理核只会互相抢 CPU
 fn probe_threads() -> usize {
+    // 排障用：JIEYA_PROBE_THREADS 可以钉住线程数，便于对比 1/4/8/16 的吞吐
+    if let Some(n) = std::env::var("JIEYA_PROBE_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return n.clamp(1, 32);
+    }
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)

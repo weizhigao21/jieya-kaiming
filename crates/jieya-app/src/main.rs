@@ -851,6 +851,16 @@ fn main() {
         let _ = std::fs::create_dir_all(parent);
     }
 
+    // 预热 7z：第一次启动它要付 Windows 加载 + 杀软扫描（约 25 ms）。
+    // 这里在窗口起来之前丢到后台线程跑一遍，用户第一次解压就不用再等这一下。
+    {
+        let exe = cfg.sevenzip_path.clone();
+        std::thread::spawn(move || {
+            let sz = SevenZip::new(exe, 30, 60);
+            let _ = sz.version();
+        });
+    }
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pick_flag = args.iter().any(|a| a == "--pick-dir");
     let last_flag = args.iter().any(|a| a == "--last-dir");

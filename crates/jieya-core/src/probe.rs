@@ -109,7 +109,12 @@ fn with_format(mut info: ArchiveInfo, archive: &Path) -> ArchiveInfo {
 }
 
 /// 空密码列目录：成功 → 解析；密码错误 → 头加密；其他 → 坏包。
+///
+/// RAR 家族先试进程内读头（省掉一次 7z 进程），失败或无把握再回退 7z。
 pub fn probe(sz: &SevenZip, archive: &Path) -> Result<ArchiveInfo> {
+    if let Some(info) = crate::rarprobe::read_info(archive) {
+        return Ok(info);
+    }
     let (code, out, err) = sz.list_raw(archive, "")?;
     if code == 0 {
         return Ok(with_format(parse_slt(&out, archive), archive));

@@ -226,6 +226,35 @@ pub fn looks_like_archive(path: &Path) -> bool {
     !sniff(path).1.is_empty() || find_embedded_archive(path).is_some()
 }
 
+/// 是否 RAR / RAR5，含外壳为 exe 的自解压包（签名常在外壳尾部几百 KB 内）。
+///
+/// 只用于「能不能改用进程内 unrar 读头」这一个判断，读失败一律回退 7z，
+/// 所以宁松不宁严：`exe` 里前 1 MB 扫到 RAR 签名就算。
+pub fn looks_like_rar(path: &Path) -> bool {
+    let (_, kind) = sniff(path);
+    if kind == "rar" || kind == "rar5" {
+        return true;
+    }
+    if ext_lower(path) != ".exe" {
+        return false;
+    }
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    let scan = meta.len().min(1024 * 1024);
+    if scan < 8 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut buf = vec![0u8; scan as usize];
+    if f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    buf.windows(6).any(|w| w == b"Rar!\x1a\x07")
+}
+
 /// 候选输入：目录递归展开，压缩包先按 magic 判定
 pub fn collect_inputs(inputs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
