@@ -153,7 +153,10 @@ impl Vault {
         Ok((added, merged))
     }
 
-    /// 候选密码：同来源 → 无来源 → 其他来源，段内按命中排序，去重保序
+    /// 候选密码：同来源 → 无来源 → 其他来源，段内「最近命中」优先，其次命中次数。
+    ///
+    /// 段内改成先看 last_hit_at：连续解同一系列时，刚用过的那把钥匙最可能还是对的；
+    /// 从没命中过的排在最后（SQLite 里 NULL 在 DESC 排序中垫底）。
     pub fn candidates_for(&self, source: &str, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -162,7 +165,8 @@ impl Vault {
                   ORDER BY CASE WHEN source = ?1 THEN 0
                                 WHEN source = '' THEN 1
                                 ELSE 2 END ASC,
-                           hit_count DESC, last_hit_at DESC
+                           last_hit_at IS NULL ASC,
+                           last_hit_at DESC, hit_count DESC
                   LIMIT ?2",
             )
             .map_err(|e| Error::Config(format!("查询密码库失败: {e}")))?;
