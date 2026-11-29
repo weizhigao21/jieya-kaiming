@@ -284,10 +284,22 @@ impl Pipeline {
                     Ok(Some(r)) => {
                         let direct = r.is_direct();
                         let path = r.path().to_path_buf();
+                        // 视图模式：包还躺在原文件里（`path` 就是那个 mp4），7z 认不出来，
+                        // 探测结论直接拿中央目录回答，省掉一次十几个 G 的 7z 扫描。
+                        let in_place = r.zip_view().is_some();
+                        if let Some(bounds) = r.zip_view() {
+                            direct_info =
+                                Some(crate::embedded::zip_view_info(bounds, &task.archive));
+                        }
                         on_event(Event::Phase {
                             task_id: task.id,
                             message: if direct {
                                 "已跳过视频头，直接解出内嵌包".into()
+                            } else if in_place {
+                                format!(
+                                    "已识别视频内嵌 {}，原地解压（不复制包体）",
+                                    r.format_label()
+                                )
                             } else {
                                 format!(
                                     "已识别视频内嵌 {}，正在按真实边界解压",
@@ -390,7 +402,13 @@ impl Pipeline {
             task.status = TaskStatus::Extracting;
             self.persist_update(&task);
             trace_mark("落点决策完成", &t0);
-            let attempt = self.attempt_extract(&task, &actual, &plan.out_dir, on_event);
+            let attempt = self.attempt_extract(
+                &task,
+                &actual,
+                &plan.out_dir,
+                recovered.as_ref().and_then(|r| r.zip_view()),
+                on_event,
+            );
             trace_mark("attempt 返回", &t0);
 
             match attempt {
@@ -635,6 +653,7 @@ impl Pipeline {
         task: &Task,
         archive: &Path,
         out_dir: &Path,
+        zip_view: Option<&crate::embedded::EmbeddedZip>,
         on_event: &F,
     ) -> Attempt {
         let file_name = task
@@ -681,8 +700,18 @@ impl Pipeline {
         }
         let total = attempts.len().saturating_sub(1);
 
-        let filter = zip_crypto::make_filter(archive);
-        let aes_entries = zip_crypto::scan(archive);
+        // 内嵌 WinZip-AES：包还躺在原 mp4 里，所有偏移以 start 为基准。
+        // 读 salt / 校验值只要几十字节，不必先把十几 G 的包体复制成 payload.zip。
+        let aes_entries = match zip_view {
+            Some(bounds) => crate::embedded::scan_aes(archive, bounds),
+            None => zip_crypto::scan(archive),
+        };
+        // ZipCrypto 的 12 字节预筛只对「已经落成物理文件」的包有意义
+        let filter = if zip_view.is_some() {
+            None
+        } else {
+            zip_crypto::make_filter(archive)
+        };
         let t_at = std::time::Instant::now();
         trace_mark("候选组装完成", &t_at);
         let mut last_msg = String::new();
@@ -697,6 +726,13 @@ impl Pipeline {
                     percent: pct,
                 })
             };
+            // 视图模式下 archive 是原视频文件，7z 从文件头读会看到 mp4 外壳，
+            // 交给它只会解错东西，这里直接拒绝。
+            if zip_view.is_some() {
+                return Attempt::Failed {
+                    msg: "内嵌包只能进程内解密，不能交给 7z（它看不到 mp4 前缀之后的数据）".into(),
+                };
+            }
             match self.sz.extract(archive, out_dir, pwd, Some(&progress), None) {
                 Ok((code, text)) => {
                     trace_mark("7z 解压返回", &t_at);

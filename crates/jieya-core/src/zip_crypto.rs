@@ -26,9 +26,9 @@ use sha1::Sha1;
 
 use crate::zip_dir;
 
-const AUTH_SIZE: usize = 10;
+pub(crate) const AUTH_SIZE: usize = 10;
 const CHUNK: usize = 4 * 1024 * 1024;
-const AES_EXTRA_TAG: u16 = 0x9901;
+pub(crate) const AES_EXTRA_TAG: u16 = 0x9901;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AesError {

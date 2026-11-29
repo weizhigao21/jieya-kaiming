@@ -75,6 +75,8 @@ pub struct EmbeddedZip {
     cd_abs: u64,
     cd_size: u64,
     count: u64,
+    /// 中央目录里声明的解压后总字节数；7z/RAR 没有目录，填 0
+    uncompressed: u64,
 }
 
 /// 这些格式本身就是正常压缩包，内部即便含 ZIP/7z 也不能当视频外壳剥离。
@@ -244,6 +246,7 @@ fn find_embedded_7z(f: &mut File, size: u64, head: &[u8]) -> Option<EmbeddedZip>
             cd_abs: 0,
             cd_size: 0,
             count: 0,
+            uncompressed: 0,
         });
     }
     None
@@ -336,6 +339,7 @@ fn find_embedded_rar(head: &[u8], size: u64) -> Option<EmbeddedZip> {
                 cd_abs: 0,
                 cd_size: 0,
                 count: 0,
+                uncompressed: 0,
             });
         }
     }
@@ -405,10 +409,12 @@ fn zip_from_tail(f: &mut File, size: u64) -> Option<EmbeddedZip> {
             continue;
         }
 
-        // 校验中央目录能顺序读完，顺带收条目名
-        let Some(members) = read_member_names(f, cd_abs, count as usize, cd_size) else {
+        // 校验中央目录能顺序读完，顺带收条目名与解压后总量
+        let Some(found) = read_entries(f, cd_abs, count as usize, cd_size) else {
             continue;
         };
+        let members: Vec<String> = found.iter().map(|e| e.name.clone()).collect();
+        let uncompressed: u64 = found.iter().map(|e| e.usize).sum();
         if start > 0 || end < size {
             return Some(EmbeddedZip {
                 start,
@@ -418,6 +424,7 @@ fn zip_from_tail(f: &mut File, size: u64) -> Option<EmbeddedZip> {
                 cd_abs,
                 cd_size,
                 count,
+                uncompressed,
             });
         }
         return None; // 普通 ZIP 不需要复制
@@ -436,7 +443,9 @@ fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 struct EntryRecord {
     name: String,
+    flags: u16,
     method: u16,
+    crc: u32,
     csize: u64,
     usize: u64,
     local_offset: u64,
@@ -495,7 +504,9 @@ fn read_entries(
 
         entries.push(EntryRecord {
             name: decode_name(raw, flags),
+            flags,
             method,
+            crc: u32_at(&buf, pos + 16)?,
             csize,
             usize,
             local_offset,
@@ -505,9 +516,95 @@ fn read_entries(
     Some(entries)
 }
 
-fn read_member_names(f: &mut File, cd_abs: u64, count: usize, cd_size: u64) -> Option<Vec<String>> {
-    read_entries(f, cd_abs, count, cd_size)
-        .map(|v| v.into_iter().map(|e| e.name).collect())
+/// 把内嵌 ZIP 的条目表换算成「原文件绝对偏移」上的 WinZip-AES 条目。
+///
+/// 走这条路径就完全不用把十几 G 的包体复制出来：读 salt / 校验值只要几十字节，
+/// 2 字节校验值就能否掉错密码，命中后 `zip_crypto::extract` 直接从原文件对应
+/// 偏移流式解密。
+///
+/// 只接受「每条都是 AE-1/AE-2 加密、压缩方式是 store 或 deflate、本地头与
+/// 中央目录对得上」的包；ZipCrypto、PKWARE 强加密以及任何对不上的情况一律
+/// 返回 `None`，退回原来的整段复制 + 7z。
+pub fn scan_aes(path: &Path, bounds: &EmbeddedZip) -> Option<Vec<crate::zip_crypto::AesEntry>> {
+    let mut f = File::open(path).ok()?;
+    let entries = read_entries(&mut f, bounds.cd_abs, bounds.count as usize, bounds.cd_size)?;
+    let mut out = Vec::new();
+    for e in entries.iter().filter(|e| !e.name.ends_with('/')) {
+        if e.method != 99 || e.flags & 0x40 != 0 {
+            return None;
+        }
+        let lho_abs = bounds.start.checked_add(e.local_offset)?;
+        f.seek(SeekFrom::Start(lho_abs)).ok()?;
+        let mut local = [0u8; 30];
+        f.read_exact(&mut local).ok()?;
+        if local[0..4] != LOCAL {
+            return None;
+        }
+        let l_flags = u16_at(&local, 6)?;
+        let l_method = u16_at(&local, 8)?;
+        if l_flags != e.flags || l_method != e.method {
+            return None;
+        }
+        let nlen = u16_at(&local, 26)? as usize;
+        let xlen = u16_at(&local, 28)? as usize;
+        let mut names = vec![0u8; nlen + xlen];
+        f.read_exact(&mut names).ok()?;
+        let fields = crate::zip_dir::extra_fields(&names[nlen..])?;
+        if fields.contains_key(&0x0017) {
+            return None; // PKWARE Strong Encryption
+        }
+        let aes = fields.get(&crate::zip_crypto::AES_EXTRA_TAG)?;
+        if aes.len() < 7 || &aes[2..4] != b"AE" {
+            return None;
+        }
+        let version = u16_at(aes, 0)?;
+        if !(1..=2).contains(&version) {
+            return None;
+        }
+        let key_size = match aes[4] {
+            1 => 16,
+            2 => 24,
+            3 => 32,
+            _ => return None,
+        };
+        let real_method = u16_at(aes, 5)?;
+        if !matches!(real_method, 0 | 8) {
+            return None;
+        }
+        let salt_size = key_size / 2;
+        let overhead = (salt_size + 2 + crate::zip_crypto::AUTH_SIZE) as u64;
+        if e.csize < overhead {
+            return None;
+        }
+        let cipher_size = e.csize - overhead;
+        let data_start = lho_abs + 30 + nlen as u64 + xlen as u64;
+
+        f.seek(SeekFrom::Start(data_start)).ok()?;
+        let mut head = vec![0u8; salt_size + 2];
+        f.read_exact(&mut head).ok()?;
+        f.seek(SeekFrom::Start(data_start + salt_size as u64 + 2 + cipher_size))
+            .ok()?;
+        let mut auth = vec![0u8; crate::zip_crypto::AUTH_SIZE];
+        f.read_exact(&mut auth).ok()?;
+
+        out.push(crate::zip_crypto::AesEntry {
+            name: e.name.clone(),
+            data_offset: data_start + salt_size as u64 + 2,
+            cipher_size,
+            file_size: e.usize,
+            method: real_method,
+            key_size,
+            salt: head[..salt_size].to_vec(),
+            verifier: head[salt_size..].to_vec(),
+            auth_code: auth,
+            crc: e.crc,
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 fn decode_name(raw: &[u8], flags: u16) -> String {
@@ -669,6 +766,8 @@ pub struct Recovered {
     path: PathBuf,
     direct: bool,
     kind: Kind,
+    /// WinZip-AES 的整体视图：`path` 就是原文件，不落任何副本
+    zip: Option<EmbeddedZip>,
 }
 
 impl Recovered {
@@ -681,6 +780,12 @@ impl Recovered {
         self.direct
     }
 
+    /// 有值表示「包还在原文件里」：解压时所有读操作都要加上 `start` 作为基准偏移，
+    /// 不能当普通文件扔给 7z。
+    pub fn zip_view(&self) -> Option<&EmbeddedZip> {
+        self.zip.as_ref()
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -688,6 +793,22 @@ impl Recovered {
     /// 界面提示用：ZIP / 7z
     pub fn format_label(&self) -> &'static str {
         self.kind.display()
+    }
+}
+
+/// 视图模式的探测结论：不跑 7z，直接拿中央目录里的数字回答。
+pub fn zip_view_info(bounds: &EmbeddedZip, path: &Path) -> crate::models::ArchiveInfo {
+    crate::models::ArchiveInfo {
+        path: path.to_path_buf(),
+        format_name: "zip".to_string(),
+        dir_count: 0,
+        file_count: bounds.members.len(),
+        total_uncompressed: bounds.uncompressed,
+        archive_size: bounds.end - bounds.start,
+        volume_count: 1,
+        flag_encrypted: true,
+        needs_password_for_listing: false,
+        entries: Vec::new(),
     }
 }
 
@@ -727,6 +848,18 @@ pub fn prepare(
                 path: direct,
                 direct: true,
                 kind: bounds.kind,
+                zip: None,
+            }));
+        }
+        // WinZip-AES：密码校验只要读 salt + 2 字节校验值，解压也能直接从原文件
+        // 对应偏移流式读，整段复制纯属白搬十几 G。包留在原地，只带出边界。
+        if scan_aes(path, &bounds).is_some() {
+            return Ok(Some(Recovered {
+                dir,
+                path: path.to_path_buf(),
+                direct: false,
+                kind: bounds.kind,
+                zip: Some(bounds),
             }));
         }
     }
@@ -778,6 +911,7 @@ pub fn prepare(
         path: recovered,
         direct: false,
         kind: bounds.kind,
+        zip: None,
     }))
 }
 
