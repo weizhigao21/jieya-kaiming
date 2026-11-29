@@ -80,7 +80,7 @@ impl SevenZip {
                     args.first().map(|s| s.as_str()).unwrap_or("")
                 )));
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(20));
         };
 
         let out = out_handle.join().unwrap_or_default();

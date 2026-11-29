@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 
 use crate::config::Config;
@@ -492,6 +493,7 @@ impl Pipeline {
     }
 
     /// 并行密码预筛：每个候选起一个 `7z t`，只测第一个条目。
+    /// 共享游标 + 命中即停：谁先命中就置位，其余线程在下一个检查点退出。
     /// 返回 (命中密码, 已试数量, 进程启动/异常数)。
     fn probe_passwords_parallel(
         &self,
@@ -500,46 +502,118 @@ impl Pipeline {
         candidates: &[String],
         threads: usize,
     ) -> (Option<String>, usize, usize) {
-        let mut found = None;
-        let mut tried = 0usize;
-        let mut errors = 0usize;
+        if candidates.is_empty() {
+            return (None, 0, 0);
+        }
+        let threads = threads.clamp(1, 16).min(candidates.len());
+        let cursor = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let found: Mutex<Option<String>> = Mutex::new(None);
+        let tried = AtomicUsize::new(0);
+        let errors = AtomicUsize::new(0);
+        let sz = self.sz.clone();
 
-        'outer: for chunk in candidates.chunks(threads.max(1)) {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|pwd| {
-                        let sz = self.sz.clone();
-                        let archive = archive.to_path_buf();
-                        let entry = entry.to_string();
-                        let pwd = pwd.clone();
-                        scope.spawn(move || {
-                            let result = sz.test_entry(&archive, &entry, &pwd);
-                            (pwd, result)
-                        })
-                    })
-                    .collect();
-
-                for h in handles {
-                    match h.join() {
-                        Ok((pwd, Ok((code, text)))) => {
-                            tried += 1;
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    if stop.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                    let index = cursor.fetch_add(1, AtomicOrdering::Relaxed);
+                    let Some(pwd) = candidates.get(index) else {
+                        break;
+                    };
+                    match sz.test_entry(archive, entry, pwd) {
+                        Ok((code, text)) => {
                             // 条目没匹配上时 7z 也返回 0，不能当成密码正确
                             if code == 0 && !text.contains("No files to process") {
-                                found = Some(pwd);
+                                tried.fetch_add(1, AtomicOrdering::Relaxed);
+                                if let Ok(mut slot) = found.lock() {
+                                    if slot.is_none() {
+                                        *slot = Some(pwd.clone());
+                                    }
+                                }
+                                stop.store(true, AtomicOrdering::Relaxed);
+                                break;
                             }
+                            tried.fetch_add(1, AtomicOrdering::Relaxed);
                         }
-                        Ok((_, Err(_))) | Err(_) => errors += 1,
+                        Err(_) => {
+                            errors.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
                     }
-                }
-            });
-            if found.is_some() {
-                break 'outer;
+                });
             }
-        }
+        });
 
-        (found, tried, errors)
+        (
+            found.into_inner().unwrap_or(None),
+            tried.load(AtomicOrdering::Relaxed),
+            errors.load(AtomicOrdering::Relaxed),
+        )
     }
+
+    /// 目录加密包的候选预筛：每个候选只跑一次 `7z l -p<候选>`。
+    ///
+    /// 目录加密（RAR `-hp` 之类）时 `7z x` 会用每个候选真解一遍数据
+    /// （0.2 s 级），而 `l` 只解密目录头（约 26 ms），是同一判定便宜一个数量级。
+    /// 退出码 0 = 目录头解开了，即密码正确；其余都算错误。
+    fn probe_by_listing(
+        &self,
+        archive: &Path,
+        candidates: &[String],
+        threads: usize,
+    ) -> (Option<String>, usize, usize) {
+        if candidates.is_empty() {
+            return (None, 0, 0);
+        }
+        let threads = threads.clamp(1, 16).min(candidates.len());
+        let cursor = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let found: Mutex<Option<String>> = Mutex::new(None);
+        let tried = AtomicUsize::new(0);
+        let errors = AtomicUsize::new(0);
+        let sz = self.sz.clone();
+
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    if stop.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                    let index = cursor.fetch_add(1, AtomicOrdering::Relaxed);
+                    let Some(pwd) = candidates.get(index) else {
+                        break;
+                    };
+                    match sz.list_raw(archive, pwd) {
+                        Ok((0, _, _)) => {
+                            tried.fetch_add(1, AtomicOrdering::Relaxed);
+                            if let Ok(mut slot) = found.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(pwd.clone());
+                                }
+                            }
+                            stop.store(true, AtomicOrdering::Relaxed);
+                            break;
+                        }
+                        Ok(_) => {
+                            tried.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        Err(_) => {
+                            errors.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+
+        (
+            found.into_inner().unwrap_or(None),
+            tried.load(AtomicOrdering::Relaxed),
+            errors.load(AtomicOrdering::Relaxed),
+        )
+    }
+
     /// 一次完整尝试：空密码 → 文件名/来源/密码库/字典候选。
     ///
     /// ZIP 先走两条快速路径：
@@ -657,10 +731,7 @@ impl Pipeline {
 
             if fast_ok && attempts.len() > 1 {
                 let candidates = &attempts[1..];
-                let threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .clamp(1, 16);
+                let threads = probe_threads();
                 on_event(Event::Phase {
                     task_id: task.id,
                     message: format!(
@@ -699,6 +770,42 @@ impl Pipeline {
             }
         }
 
+        // 目录加密（不给密码连目录都列不出来）的包：候选只跑 `7z l`。
+        // 这类包拿不到条目表，以前会落到最后的串行整包解压（每个候选 0.2 s 级），
+        // 30 个候选要 6～7 秒；`l` 只解密目录头（约 26 ms），命中即停后是 0.1 s 级。
+        let header_encrypted = !is_7z
+            && task
+                .info
+                .as_ref()
+                .map(|i| i.needs_password_for_listing)
+                .unwrap_or(false);
+        if header_encrypted && filter.is_none() && aes_entries.is_none() && attempts.len() > 1 {
+            let candidates = &attempts[1..];
+            let threads = probe_threads();
+            on_event(Event::Phase {
+                task_id: task.id,
+                message: format!(
+                    "并行列目录试密码：{} 个候选，{} 线程",
+                    candidates.len(),
+                    threads
+                ),
+            });
+            let (found, tried, errors) = self.probe_by_listing(archive, candidates, threads);
+            if let Some(pwd) = found {
+                on_event(Event::Phase {
+                    task_id: task.id,
+                    message: "候选密码命中（目录已解开），开始整包解压".into(),
+                });
+                return extract_pwd(&pwd);
+            }
+            if errors == 0 && tried > 0 {
+                cleanup(out_dir);
+                return Attempt::NeedsPassword {
+                    last_msg: format!("并行列目录试了 {tried} 个候选密码，均不正确"),
+                };
+            }
+        }
+
         // 非 ZIP 的加密包：先用 `7z t` 只测第一个条目，并行排除错误密码。
         // 7zAES 的 KDF 很贵，串行整包解一次 0.2~0.3s；`t` 单条目约 0.07~0.1s，
         // 多进程并行后候选密码的吞吐能翻几倍。
@@ -724,10 +831,7 @@ impl Pipeline {
 
                 if attempts.len() > 1 {
                     let candidates = &attempts[1..];
-                    let threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .clamp(2, 16);
+                    let threads = probe_threads();
                     on_event(Event::Phase {
                         task_id: task.id,
                         message: format!(
@@ -1096,6 +1200,14 @@ fn mask_password(pwd: &str) -> String {
     }
     let head: String = chars[..2].iter().collect();
     format!("{head}{}", "*".repeat(chars.len() - 2))
+}
+
+/// 候选预筛线程数：KDF 是 CPU 密集型，超过物理核只会互相抢 CPU
+fn probe_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
 }
 
 /// 同卷 rename，跨卷复制后删除源

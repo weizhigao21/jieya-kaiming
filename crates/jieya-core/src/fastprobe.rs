@@ -4,6 +4,8 @@
 //! 19GB 包头的反复扫描，又不用自己实现 BCJ2/PPMd/分卷这些边缘格式。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use sevenz_rust2::{ArchiveReader, Error};
 
@@ -68,48 +70,68 @@ pub fn verify(archive: &Path, password: &str) -> Probe {
     }
 }
 
-/// 多线程快筛。命中就返回；全部错误返回 `AllWrong`；
-/// 任一候选遇到不支持的结构就返回 `Unsupported`，让上层回退 7z。
+/// 多线程快筛。命中就立刻返回（不等同批其它候选跑完）；
+/// 全部错误返回 `AllWrong`；任一候选遇到不支持的结构就返回 `Unsupported`，让上层回退 7z。
 pub fn probe_candidates(archive: &Path, candidates: &[String], threads: usize) -> Batch {
-    let mut found = None;
-    let mut tried = 0usize;
-    let mut unsupported = None;
+    if candidates.is_empty() {
+        return Batch::Failed("没有可试的候选密码".into());
+    }
+    // KDF 是 CPU 密集型，线程数超过候选数只是空转
+    let threads = threads.clamp(1, 16).min(candidates.len());
+    let cursor = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let tried = AtomicUsize::new(0);
+    let found: Mutex<Option<String>> = Mutex::new(None);
+    let unsupported: Mutex<Option<String>> = Mutex::new(None);
 
+    // 共享游标 + 停止位：谁先命中就置位，其余线程在下一个检查点自己退出，
+    // 不用等整批 join —— 首个候选就对时几乎没有等待。
     std::thread::scope(|scope| {
-        for chunk in candidates.chunks(threads.max(1)) {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|pwd| {
-                    let archive = archive.to_path_buf();
-                    let pwd = pwd.clone();
-                    scope.spawn(move || {
-                        let result = verify(&archive, &pwd);
-                        (pwd, result)
-                    })
-                })
-                .collect();
-
-            for handle in handles {
-                match handle.join() {
-                    Ok((pwd, Probe::Match)) => found = Some(pwd),
-                    Ok((_, Probe::Wrong)) => tried += 1,
-                    Ok((_, Probe::Unsupported(msg))) => unsupported = Some(msg),
-                    Err(_) => unsupported = Some("快筛线程异常".into()),
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
                 }
-            }
-            if found.is_some() {
-                break;
-            }
+                let index = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(pwd) = candidates.get(index) else {
+                    break;
+                };
+                match verify(archive, pwd) {
+                    Probe::Match => {
+                        tried.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut slot) = found.lock() {
+                            if slot.is_none() {
+                                *slot = Some(pwd.clone());
+                            }
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Probe::Wrong => {
+                        tried.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Probe::Unsupported(msg) => {
+                        if let Ok(mut slot) = unsupported.lock() {
+                            if slot.is_none() {
+                                *slot = Some(msg);
+                            }
+                        }
+                    }
+                }
+            });
         }
     });
 
-    if let Some(pwd) = found {
+    if let Some(pwd) = found.into_inner().unwrap_or(None) {
         Batch::Found(pwd)
-    } else if let Some(msg) = unsupported {
+    } else if let Some(msg) = unsupported.into_inner().unwrap_or(None) {
         Batch::Unsupported(msg)
-    } else if tried > 0 {
-        Batch::AllWrong(tried)
     } else {
-        Batch::Failed("没有可试的候选密码".into())
+        let tried = tried.load(Ordering::Relaxed);
+        if tried > 0 {
+            Batch::AllWrong(tried)
+        } else {
+            Batch::Failed("没有可试的候选密码".into())
+        }
     }
 }
