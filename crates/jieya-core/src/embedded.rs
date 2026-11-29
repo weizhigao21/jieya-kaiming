@@ -607,6 +607,77 @@ pub fn scan_aes(path: &Path, bounds: &EmbeddedZip) -> Option<Vec<crate::zip_cryp
     }
 }
 
+/// 内层只有一条 7z 时，直接在解密流上解压，不落十几 G 的中间包。
+///
+/// 视频壳里的 7z 通常是「外层 ZIP 一条 store 成员」，落地它只是为了让 7z.exe
+/// 能拿到一个物理文件。这里改用 `AesMemberReader` 把这条成员的密文包装成
+/// 可随机访问的只读文件，直接喂给纯 Rust 的 7z 解码器：省掉一次 17 GB 写盘
+/// 和一次 17 GB 回读，也不用再留中间文件。
+///
+/// 返回 `None` 表示不适用（成员不是单个 7z、外层密码不对、内层密码不对），
+/// 交回原有路径；`Some(Ok(n))` 是成功写出 n 个文件；`Some(Err)` 是确实解了但出错。
+pub fn inline_sevenz(
+    archive: &Path,
+    bounds: &EmbeddedZip,
+    password: &str,
+    dest: &Path,
+    on_progress: Option<&dyn Fn(u8)>,
+) -> Option<Result<usize, String>> {
+    if bounds.members.len() != 1 || !bounds.members[0].to_ascii_lowercase().ends_with(".7z") {
+        return None;
+    }
+    let entries = scan_aes(archive, bounds)?;
+    let entry = entries.first()?;
+    let reader = crate::zip_crypto::AesMemberReader::open(archive, entry, password)?;
+    let mut ar = sevenz_rust2::ArchiveReader::new(reader, password.into()).ok()?;
+
+    // 和落地路径保持一致：内层 7z 的内容解到同名目录（Destiny.7z → Destiny/）
+    let stem = bounds.members[0]
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("inner")
+        .trim_end_matches(".7z")
+        .trim_end_matches(".7Z");
+    let dest = &dest.join(if stem.is_empty() { "inner" } else { stem });
+
+    let total = entry.file_size.max(1);
+    let mut written = 0usize;
+    let mut done = 0u64;
+    let mut last = 255u8;
+    let res = ar.for_each_entries(|ent, r| {
+        let Some(target) = crate::zip_crypto::safe_target(dest, ent.name()) else {
+            return Ok(true);
+        };
+        if ent.is_directory() {
+            let _ = std::fs::create_dir_all(&target);
+            return Ok(true);
+        }
+        if let Some(p) = target.parent() {
+            std::fs::create_dir_all(p).map_err(sevenz_rust2::Error::from)?;
+        }
+        let mut f = std::fs::File::create(&target).map_err(sevenz_rust2::Error::from)?;
+        let n = std::io::copy(r, &mut f).map_err(sevenz_rust2::Error::from)?;
+        done += n;
+        written += 1;
+        if let Some(cb) = on_progress {
+            let pct = ((done.min(total) * 100) / total) as u8;
+            if pct != last {
+                last = pct;
+                cb(pct);
+            }
+        }
+        Ok(true)
+    });
+    match res {
+        Ok(()) => Some(Ok(written)),
+        // 密码不对：交回原有路径，让候选循环继续（最后会落地让子任务试）
+        Err(sevenz_rust2::Error::MaybeBadPassword(_))
+        | Err(sevenz_rust2::Error::ChecksumVerificationFailed)
+        | Err(sevenz_rust2::Error::PasswordRequired) => None,
+        Err(e) => Some(Err(format!("内层 7z 解压失败：{e}"))),
+    }
+}
+
 fn decode_name(raw: &[u8], flags: u16) -> String {
     if flags & 0x800 != 0 {
         if let Ok(s) = std::str::from_utf8(raw) {

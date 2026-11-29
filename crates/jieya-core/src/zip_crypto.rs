@@ -363,8 +363,118 @@ impl Ctr {
     }
 }
 
+/// 把 WinZip-AES 条目的密文当成一个可随机访问的只读文件。
+///
+/// 7z 这类格式的头在末尾，解码前必须先 seek 到末尾再跳回来，所以「解密流」
+/// 必须支持 Seek：定位后把 CTR 计数器重置到对应的 16 字节块即可。
+/// 解码器每次只读几十 KB，所以这里再缓存一个 4 MB 窗口，避免每一小段
+/// 都重新 seek + 重算 AES。
+pub struct AesMemberReader {
+    file: File,
+    cipher: BlockCipher,
+    base: u64,
+    len: u64,
+    pos: u64,
+    win_start: u64,
+    win: Vec<u8>,
+}
+
+/// 解密窗口：4 MB 一填
+const READ_WINDOW: u64 = 4 * 1024 * 1024;
+
+impl AesMemberReader {
+    /// 密码不对（校验值不匹配）返回 None。
+    pub fn open(archive: &Path, entry: &AesEntry, password: &str) -> Option<Self> {
+        let (enc_key, _, check) = derive(password.as_bytes(), &entry.salt, entry.key_size);
+        if check != entry.verifier {
+            return None;
+        }
+        let cipher = BlockCipher::new(&enc_key)?;
+        let file = File::open(archive).ok()?;
+        Some(Self {
+            file,
+            cipher,
+            base: entry.data_offset,
+            len: entry.cipher_size,
+            pos: 0,
+            win_start: 0,
+            win: Vec::new(),
+        })
+    }
+
+    /// 明文总长度（密文长度，WinZip-AES 是等长的）。
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// 把包含 `pos` 的 4 MB 窗口解密进 `win`。
+    fn fill(&mut self, pos: u64) -> std::io::Result<()> {
+        let start = pos - (pos % 16);
+        let want = READ_WINDOW.min(self.len - start) as usize;
+        let mut raw = vec![0u8; want];
+        self.file.seek(SeekFrom::Start(self.base + start))?;
+        self.file.read_exact(&mut raw)?;
+        let mut next = (start / 16) as u128 + 1;
+        for chunk in raw.chunks_mut(16) {
+            let mut block = [0u8; 16];
+            block.copy_from_slice(&next.to_le_bytes());
+            next = next.wrapping_add(1);
+            self.cipher.encrypt_block(&mut block);
+            for (i, b) in chunk.iter_mut().enumerate() {
+                *b ^= block[i];
+            }
+        }
+        self.win_start = start;
+        self.win = raw;
+        Ok(())
+    }
+}
+
+impl Read for AesMemberReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let hit = self.pos >= self.win_start
+            && self.pos < self.win_start + self.win.len() as u64;
+        if !hit {
+            self.fill(self.pos)?;
+        }
+        let off = (self.pos - self.win_start) as usize;
+        let avail = self.win.len().saturating_sub(off);
+        let n = buf
+            .len()
+            .min(avail)
+            .min((self.len - self.pos) as usize);
+        if n == 0 {
+            return Ok(0);
+        }
+        buf[..n].copy_from_slice(&self.win[off..off + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for AesMemberReader {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let target = match from {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::End(n) => self.len as i64 + n,
+            SeekFrom::Current(n) => self.pos as i64 + n,
+        };
+        if target < 0 || target as u64 > self.len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "定位越界",
+            ));
+        }
+        self.pos = target as u64;
+        Ok(self.pos)
+    }
+}
+
 /// 把条目名落成 dest 下的路径；越界（绝对路径、盘符、`..`）一律拒收
-fn safe_target(dest: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn safe_target(dest: &Path, name: &str) -> Option<PathBuf> {
     let cleaned = name.replace('\\', "/");
     let cleaned = cleaned.trim_start_matches('/');
     let parts: Vec<&str> = cleaned

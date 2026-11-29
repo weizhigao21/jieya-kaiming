@@ -1049,6 +1049,37 @@ impl Pipeline {
                             if pwd.is_empty() { "空密码" } else { "候选密码" }
                         ),
                     });
+
+                    // 内层恰好是一条 7z：直接在解密流上解，不落中间包
+                    if let Some(bounds) = zip_view {
+                        if let Some(res) = crate::embedded::inline_sevenz(
+                            archive,
+                            bounds,
+                            &pwd,
+                            out_dir,
+                            Some(&progress),
+                        ) {
+                            match res {
+                                Ok(n) => {
+                                    on_event(Event::Phase {
+                                        task_id,
+                                        message: format!(
+                                            "内层 7z 直解完成，{n} 个文件（中间包未落地）"
+                                        ),
+                                    });
+                                    self.record_hit(&pwd, &source, fp);
+                                    return Attempt::Success {
+                                        password: if pwd.is_empty() { None } else { Some(pwd) },
+                                    };
+                                }
+                                Err(msg) => {
+                                    cleanup(out_dir);
+                                    return Attempt::Failed { msg };
+                                }
+                            }
+                        }
+                    }
+
                     match zip_crypto::extract(
                         archive,
                         out_dir,
@@ -1340,13 +1371,19 @@ impl Pipeline {
             if NOT_ARCHIVE_EXTS.contains(&ext.as_str()) {
                 continue;
             }
-            if VIDEO_EXTS.contains(&ext.as_str()) && detect::find_embedded_archive(&path).is_none() {
+            // 产物里的视频就是内容本身，不再按「视频壳包」去检测外壳：
+            // 外壳包几乎只出现在最外层输入，嵌套两层的情况极少；
+            // 而几百个视频各读 4 MB 头 + 1 MB 尾，实测要多花一分多钟。
+            if VIDEO_EXTS.contains(&ext.as_str()) {
                 continue;
             }
             if probe::is_non_first_volume(&path) {
                 continue;
             }
-            if detect::looks_like_archive(&path) {
+            // 只做魔数嗅探：`looks_like_archive` 对每个不认识的文件还会读
+            // 4 MB 头 + 1 MB 尾去找「视频壳里的包」，七千个产物扫下来要 85 秒。
+            // 视频扩展名在上面已经单独做过外壳判断，这里不必再来一遍。
+            if !detect::sniff_format(&path).is_empty() {
                 found.push(path);
             }
         }
