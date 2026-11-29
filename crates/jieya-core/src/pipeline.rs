@@ -787,21 +787,32 @@ impl Pipeline {
                 .unwrap_or(false);
         if is_rar && filter.is_none() && aes_entries.is_none() && attempts.len() > 1 {
             let mut fast_ok = true;
-            match rarprobe::verify(archive, "") {
-                rarprobe::Probe::Match => {
-                    on_event(Event::Phase {
-                        task_id: task.id,
-                        message: "RAR 进程内快筛：空密码通过".into(),
-                    });
-                    return extract_pwd("");
-                }
-                rarprobe::Probe::Wrong => {}
-                rarprobe::Probe::Unsupported(msg) => {
-                    fast_ok = false;
-                    on_event(Event::Phase {
-                        task_id: task.id,
-                        message: format!("RAR 进程内快筛不支持（{msg}），回退 7z"),
-                    });
+            // 目录加密的包：探测那一步已经用 `-p""` 列过目录并失败，等于空密码已经试过，
+            // 这里再开一次包只是重复劳动。
+            let empty_pw_known_wrong = task
+                .info
+                .as_ref()
+                .map(|i| i.needs_password_for_listing)
+                .unwrap_or(false);
+            if empty_pw_known_wrong {
+                // 跳过 verify("")
+            } else {
+                match rarprobe::verify(archive, "") {
+                    rarprobe::Probe::Match => {
+                        on_event(Event::Phase {
+                            task_id: task.id,
+                            message: "RAR 进程内快筛：空密码通过".into(),
+                        });
+                        return extract_pwd("");
+                    }
+                    rarprobe::Probe::Wrong => {}
+                    rarprobe::Probe::Unsupported(msg) => {
+                        fast_ok = false;
+                        on_event(Event::Phase {
+                            task_id: task.id,
+                            message: format!("RAR 进程内快筛不支持（{msg}），回退 7z"),
+                        });
+                    }
                 }
             }
 
@@ -1241,6 +1252,10 @@ impl Pipeline {
                 .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
                 .unwrap_or_default();
             if COMPOUND_ZIP_EXTS.contains(&ext.as_str()) {
+                continue;
+            }
+            // 图片/音频/纯文本这类产物先按扩展名排掉，省掉一次 open + 魔数嗅探
+            if NOT_ARCHIVE_EXTS.contains(&ext.as_str()) {
                 continue;
             }
             if VIDEO_EXTS.contains(&ext.as_str()) && detect::find_embedded_archive(&path).is_none() {

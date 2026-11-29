@@ -80,7 +80,7 @@ impl SevenZip {
                     args.first().map(|s| s.as_str()).unwrap_or("")
                 )));
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(5));
         };
 
         let out = out_handle.join().unwrap_or_default();
@@ -194,6 +194,7 @@ impl SevenZip {
         });
 
         let deadline = Instant::now() + self.extract_timeout;
+        let loop_start = Instant::now();
         let code = loop {
             while let Ok(pct) = rx.try_recv() {
                 if let Some(cb) = on_progress {
@@ -226,7 +227,14 @@ impl SevenZip {
                     archive.display()
                 )));
             }
-            thread::sleep(Duration::from_millis(200));
+            // 先短睡把「小包几十毫秒就解完」的尾巴收干净，超过 200 ms 后再退到 25 ms 一次，
+            // 长时间解压（几个 G）也就多几次 syscall，感知不到。
+            let waited = Instant::now().saturating_duration_since(loop_start);
+            thread::sleep(if waited < Duration::from_millis(200) {
+                Duration::from_millis(5)
+            } else {
+                Duration::from_millis(25)
+            });
         };
 
         let text = out_handle.join().unwrap_or_default();

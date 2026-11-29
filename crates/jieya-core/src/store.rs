@@ -96,6 +96,16 @@ impl TaskStore {
         }
         let conn = Connection::open(db_path)
             .map_err(|e| crate::Error::Other(format!("打开任务库失败: {e}")))?;
+        // 任务表是「进度看板」不是账本：每次状态变更都 fsync 纯属浪费（单次 4~5 ms，
+        // 一个任务要改 5 次）。WAL + synchronous=NORMAL 只在 checkpoint 时落盘，
+        // 进程崩溃最多丢最后一次状态，重启后任务本来就该重跑。
+        if let Err(e) = conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000;",
+        ) {
+            eprintln!("任务库 pragma 设置失败（继续用默认日志模式）: {e}");
+        }
+        // GUI 与 CLI 可能同时开着同一个任务库：被锁时等 3 秒再报错，而不是立刻失败。
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(3000));
         conn.execute_batch(SCHEMA)
             .map_err(|e| crate::Error::Other(format!("建表失败: {e}")))?;
         let mut store = Self {
