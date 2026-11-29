@@ -7,6 +7,7 @@ use crate::config::Config;
 use crate::detect::{self, COMPOUND_ZIP_EXTS, NOT_ARCHIVE_EXTS, VIDEO_EXTS};
 use crate::error::{Error, Result};
 use crate::fastprobe;
+use crate::fingerprint;
 use crate::models::{Task, TaskStatus};
 use crate::output::{self, OutputMode, OutputPlan};
 use crate::password::{self, build_candidates};
@@ -642,6 +643,17 @@ impl Pipeline {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let source = password::extract_source(&file_name);
+        // 这个包以前用哪把钥匙开的？改名、搬家、重新下载都不影响。
+        let t_fp = std::time::Instant::now();
+        let fp = fingerprint::of(archive);
+        let cached = fp.and_then(|f| self.cached_hit(f));
+        trace_mark("包指纹", &t_fp);
+        if std::env::var_os("JIEYA_TRACE").is_some() {
+            eprintln!(
+                "[trace] fp={fp:?} cached={cached:?} store_open={}",
+                self.store.is_some()
+            );
+        }
         let vault_candidates = self
             .vault
             .as_ref()
@@ -649,8 +661,14 @@ impl Pipeline {
             .unwrap_or_default();
         let candidates = build_candidates(&file_name, &source, &vault_candidates);
 
-        // 避免与空密码或重复候选撞车
+        // 避免与空密码或重复候选撞车。顺序即命中概率：
+        // 空密码 → 这个包的历史答案 → 手动密码 → 文件名/来源/密码库/内置字典。
         let mut attempts: Vec<String> = vec![String::new()];
+        if let Some(p) = &cached {
+            if !p.is_empty() && !attempts.contains(p) {
+                attempts.push(p.clone());
+            }
+        }
         if let Some(p) = &self.manual_password {
             if !attempts.contains(p) {
                 attempts.push(p.clone());
@@ -684,7 +702,7 @@ impl Pipeline {
                     trace_mark("7z 解压返回", &t_at);
                     let (ok, wrong_pw, msg) = probe::classify_extract(code, &text);
                     if ok {
-                        self.record_hit(pwd, &source);
+                        self.record_hit(pwd, &source, fp);
                         return Attempt::Success {
                             password: if pwd.is_empty() {
                                 None
@@ -1004,7 +1022,7 @@ impl Pipeline {
                         None,
                     ) {
                         Ok(_) => {
-                            self.record_hit(&pwd, &source);
+                            self.record_hit(&pwd, &source, fp);
                             return Attempt::Success {
                                 password: if pwd.is_empty() { None } else { Some(pwd) },
                             };
@@ -1056,7 +1074,7 @@ impl Pipeline {
                 Ok((code, text)) => {
                     let (ok, wrong_pw, msg) = probe::classify_extract(code, &text);
                     if ok {
-                        self.record_hit(&pwd, &source);
+                        self.record_hit(&pwd, &source, fp);
                         return Attempt::Success {
                             password: if pwd.is_empty() { None } else { Some(pwd) },
                         };
@@ -1088,12 +1106,26 @@ impl Pipeline {
         Attempt::NeedsPassword { last_msg }
     }
 
-    fn record_hit(&self, password: &str, source: &str) {
+    /// 这个包的历史答案（没有记录就返回 `None`）。
+    fn cached_hit(&self, fingerprint: i64) -> Option<String> {
+        let store = self.store.as_ref()?;
+        let guard = store.lock().ok()?;
+        guard.hit_password(fingerprint)
+    }
+
+    fn record_hit(&self, password: &str, source: &str, fingerprint: Option<i64>) {
         if password.is_empty() {
             return;
         }
         if let Some(v) = &self.vault {
             let _ = v.record_success(password, source);
+        }
+        // 记住「这个包 → 这把密码」。密码库只按文件名认，改名就认不出；
+        // 指纹认内容，搬到哪个目录、改成什么名字都是同一个包。
+        if let (Some(fp), Some(store)) = (fingerprint, &self.store) {
+            if let Ok(mut guard) = store.lock() {
+                let _ = guard.remember_hit(fp, password);
+            }
         }
     }
 

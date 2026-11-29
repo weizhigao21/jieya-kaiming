@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "jieya-app"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "jieya-core",
  "rfd",
@@ -2049,14 +2049,14 @@ dependencies = [
 
 [[package]]
 name = "jieya-cli"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "jieya-core",
 ]
 
 [[package]]
 name = "jieya-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "aes 0.8.4",
  "chrono",

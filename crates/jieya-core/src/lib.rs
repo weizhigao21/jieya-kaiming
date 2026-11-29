@@ -18,6 +18,7 @@ pub mod detect;
 pub mod embedded;
 pub mod error;
 pub mod fastprobe;
+pub mod fingerprint;
 pub mod fmt;
 pub mod models;
 pub mod name_repair;

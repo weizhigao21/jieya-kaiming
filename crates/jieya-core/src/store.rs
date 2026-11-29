@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+-- 包指纹 → 上次用它解开的密码。只记成功，一个包一行，不记失败：
+-- 失败记忆会把「后来才加进密码库的新密码」永久挡在门外。
+CREATE TABLE IF NOT EXISTS archive_hits (
+    fingerprint INTEGER PRIMARY KEY,
+    password TEXT NOT NULL
+);
 ";
 
 /// 老库补列：`CREATE TABLE IF NOT EXISTS` 对已存在的表是空操作，加列必须显式 ALTER。
@@ -250,6 +256,30 @@ impl TaskStore {
             .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
             .map_err(other)?;
         Ok(n as usize)
+    }
+
+    /// 这个包上次用哪把密码解开的（`None` = 没记录过，或从没成功过）。
+    ///
+    /// 刻意只查一次主键，不做任何排序或连表：包指纹就是主键，命中即返回。
+    pub fn hit_password(&self, fingerprint: i64) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT password FROM archive_hits WHERE fingerprint=?1",
+                params![fingerprint],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    /// 记住「这个包用这把密码解开了」。同一个包后来换了密码会覆盖旧值。
+    pub fn remember_hit(&mut self, fingerprint: i64, password: &str) -> crate::Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO archive_hits(fingerprint, password) VALUES(?1,?2)",
+                params![fingerprint, password],
+            )
+            .map_err(other)?;
+        Ok(())
     }
 }
 
