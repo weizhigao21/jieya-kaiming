@@ -4,7 +4,14 @@
 //! 正则引擎；规则本身也和原版 `password_finder.py` 逐条对齐。
 
 pub const BUILTIN_DICT: &[&str] = &[
-    "123456", "1234", "12345678", "1234567890", "password", "admin", "88888888", "66666666",
+    "123456",
+    "1234",
+    "12345678",
+    "1234567890",
+    "password",
+    "admin",
+    "88888888",
+    "66666666",
 ];
 
 const KEYWORDS: &[&str] = &["密码", "密碼", "password", "passwd", "pw", "pass"];
@@ -54,7 +61,7 @@ fn password_in_bracket(content: &str) -> Option<String> {
 pub fn extract_passwords_from_name(name: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut push = |pwd: String| {
-        if !pwd.is_empty() && !found.iter().any(|p| *p == pwd) {
+        if !pwd.is_empty() && !found.contains(&pwd) {
             found.push(pwd);
         }
     };
@@ -92,7 +99,10 @@ pub fn extract_passwords_from_name(name: &str) -> Vec<String> {
                     .chars()
                     .take_while(|c| {
                         c.is_ascii_alphanumeric()
-                            || matches!(c, '@' | '#' | '$' | '_' | '&' | '+' | '-' | '.' | '~' | '^')
+                            || matches!(
+                                c,
+                                '@' | '#' | '$' | '_' | '&' | '+' | '-' | '.' | '~' | '^'
+                            )
                     })
                     .collect();
                 // `password:xk9-2024.zip` 里的 `.zip` 是文件后缀，不属于密码
@@ -131,15 +141,13 @@ fn valid_domain(s: &str) -> bool {
     if !TLDS.contains(&tld) {
         return false;
     }
-    lower
-        .split('.')
-        .all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-                && label.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && label.ends_with(|c: char| c.is_ascii_alphanumeric())
-        })
+    lower.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && label.ends_with(|c: char| c.is_ascii_alphanumeric())
+    })
 }
 
 /// 从文件名提取来源域名：优先括号内的完整域名，兜底宽松匹配

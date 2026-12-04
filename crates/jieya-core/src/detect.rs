@@ -110,7 +110,10 @@ fn parse_split_style(name: &str) -> Option<(String, u32)> {
         return None;
     }
     let num: u32 = tail.parse().ok()?;
-    Some((format!("{}.{}", base.to_ascii_lowercase(), ext.to_ascii_lowercase()), num))
+    Some((
+        format!("{}.{}", base.to_ascii_lowercase(), ext.to_ascii_lowercase()),
+        num,
+    ))
 }
 
 /// 整组分卷的 (总字节数, 卷数)；非分卷返回 (自身大小, 1)。

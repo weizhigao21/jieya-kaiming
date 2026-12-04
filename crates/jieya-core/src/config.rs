@@ -30,8 +30,7 @@ pub fn detect_sevenzip(explicit: Option<&str>) -> Result<PathBuf> {
         }
     }
     let pf = env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-    let pf86 =
-        env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+    let pf86 = env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
     for base in [pf, pf86] {
         let pb = Path::new(&base).join("7-Zip").join("7z.exe");
         if pb.is_file() {

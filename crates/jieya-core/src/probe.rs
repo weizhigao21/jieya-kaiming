@@ -6,12 +6,7 @@ use crate::error::{Error, Result};
 use crate::models::{ArchiveEntry, ArchiveInfo};
 use crate::sevenzip::SevenZip;
 
-const WRONG_PW_MARKERS: &[&str] = &[
-    "wrong password",
-    "错误的密码",
-    "密码错误",
-    "密码不正确",
-];
+const WRONG_PW_MARKERS: &[&str] = &["wrong password", "错误的密码", "密码错误", "密码不正确"];
 const NEEDS_PW_MARKERS: &[&str] = &["break signaled", "中断信号"];
 
 /// 分卷容器名的 Type 不是「格式」
@@ -121,7 +116,10 @@ pub fn probe(sz: &SevenZip, archive: &Path) -> Result<ArchiveInfo> {
     }
     let text = format!("{out}{err}");
     let low = text.to_ascii_lowercase();
-    if WRONG_PW_MARKERS.iter().any(|m| low.contains(m) || text.contains(m)) {
+    if WRONG_PW_MARKERS
+        .iter()
+        .any(|m| low.contains(m) || text.contains(m))
+    {
         let mut info = ArchiveInfo {
             path: archive.to_path_buf(),
             needs_password_for_listing: true,
@@ -136,7 +134,11 @@ pub fn probe(sz: &SevenZip, archive: &Path) -> Result<ArchiveInfo> {
 }
 
 /// 用已知密码复探加密包，补上真实的解压后总大小
-pub fn probe_with_password(sz: &SevenZip, archive: &Path, password: &str) -> Result<Option<ArchiveInfo>> {
+pub fn probe_with_password(
+    sz: &SevenZip,
+    archive: &Path,
+    password: &str,
+) -> Result<Option<ArchiveInfo>> {
     let (code, out, _err) = sz.list_raw(archive, password)?;
     if code != 0 {
         return Ok(None);
@@ -174,8 +176,12 @@ pub fn classify_extract(exit_code: i32, text: &str) -> (bool, bool, String) {
         return (true, false, String::new());
     }
     let low = text.to_ascii_lowercase();
-    let wrong_pw = WRONG_PW_MARKERS.iter().any(|m| low.contains(m) || text.contains(m))
-        || NEEDS_PW_MARKERS.iter().any(|m| low.contains(m) || text.contains(m));
+    let wrong_pw = WRONG_PW_MARKERS
+        .iter()
+        .any(|m| low.contains(m) || text.contains(m))
+        || NEEDS_PW_MARKERS
+            .iter()
+            .any(|m| low.contains(m) || text.contains(m));
     let msg = {
         let t = text.trim();
         if t.is_empty() {
@@ -192,7 +198,11 @@ fn truncate_tail(s: &str, max_chars: usize) -> String {
     if chars.len() <= max_chars {
         return s.trim().to_string();
     }
-    chars[chars.len() - max_chars..].iter().collect::<String>().trim().to_string()
+    chars[chars.len() - max_chars..]
+        .iter()
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// 这个文件是不是分卷的非首卷（只解首卷）

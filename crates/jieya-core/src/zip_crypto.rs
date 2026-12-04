@@ -55,7 +55,11 @@ fn crc_table() -> &'static [u32; 256] {
         for (i, slot) in table.iter_mut().enumerate() {
             let mut v = i as u32;
             for _ in 0..8 {
-                v = if v & 1 != 0 { (v >> 1) ^ 0xEDB8_8320 } else { v >> 1 };
+                v = if v & 1 != 0 {
+                    (v >> 1) ^ 0xEDB8_8320
+                } else {
+                    v >> 1
+                };
             }
             *slot = v;
         }
@@ -69,7 +73,7 @@ fn zipcrypto_last_byte(password: &[u8], header: &[u8]) -> u8 {
     for &c in password {
         k0 = (k0 >> 8) ^ table[((k0 ^ c as u32) & 0xFF) as usize];
         k1 = (k1.wrapping_add(k0 & 0xFF))
-            .wrapping_mul(13_477_5813)
+            .wrapping_mul(134_775_813)
             .wrapping_add(1);
         k2 = (k2 >> 8) ^ table[((k2 ^ (k1 >> 24)) & 0xFF) as usize];
     }
@@ -79,7 +83,7 @@ fn zipcrypto_last_byte(password: &[u8], header: &[u8]) -> u8 {
         plain = c ^ (((temp.wrapping_mul(temp ^ 1)) >> 8) & 0xFF) as u8;
         k0 = (k0 >> 8) ^ table[((k0 ^ plain as u32) & 0xFF) as usize];
         k1 = (k1.wrapping_add(k0 & 0xFF))
-            .wrapping_mul(13_477_5813)
+            .wrapping_mul(134_775_813)
             .wrapping_add(1);
         k2 = (k2 >> 8) ^ table[((k2 ^ (k1 >> 24)) & 0xFF) as usize];
     }
@@ -227,7 +231,10 @@ pub fn scan(path: &Path) -> Option<Vec<AesEntry>> {
     let entries = zip_dir::read_entries(path)?;
     let mut f = File::open(path).ok()?;
     let mut out = Vec::new();
-    for e in entries.iter().filter(|e| !zip_dir::is_dir_name(&e.name_raw)) {
+    for e in entries
+        .iter()
+        .filter(|e| !zip_dir::is_dir_name(&e.name_raw))
+    {
         if e.method != 99 || e.flags & 0x40 != 0 {
             return None;
         }
@@ -257,9 +264,14 @@ pub fn scan(path: &Path) -> Option<Vec<AesEntry>> {
             return None;
         }
         let cipher_size = e.csize - (salt_size + 2 + AUTH_SIZE) as u64;
-        let data_start = e.local_offset + 30 + local.name_raw.len() as u64 + local.extra.len() as u64;
+        let data_start =
+            e.local_offset + 30 + local.name_raw.len() as u64 + local.extra.len() as u64;
         let salt = read_at(&mut f, data_start, salt_size + 2)?;
-        let auth = read_at(&mut f, data_start + salt_size as u64 + 2 + cipher_size, AUTH_SIZE)?;
+        let auth = read_at(
+            &mut f,
+            data_start + salt_size as u64 + 2 + cipher_size,
+            AUTH_SIZE,
+        )?;
         out.push(AesEntry {
             name: decode_name(&e.name_raw, e.flags),
             data_offset: data_start + salt_size as u64 + 2,
@@ -407,6 +419,10 @@ impl AesMemberReader {
         self.len
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// 把包含 `pos` 的 4 MB 窗口解密进 `win`。
     fn fill(&mut self, pos: u64) -> std::io::Result<()> {
         let start = pos - (pos % 16);
@@ -435,17 +451,13 @@ impl Read for AesMemberReader {
         if self.pos >= self.len || buf.is_empty() {
             return Ok(0);
         }
-        let hit = self.pos >= self.win_start
-            && self.pos < self.win_start + self.win.len() as u64;
+        let hit = self.pos >= self.win_start && self.pos < self.win_start + self.win.len() as u64;
         if !hit {
             self.fill(self.pos)?;
         }
         let off = (self.pos - self.win_start) as usize;
         let avail = self.win.len().saturating_sub(off);
-        let n = buf
-            .len()
-            .min(avail)
-            .min((self.len - self.pos) as usize);
+        let n = buf.len().min(avail).min((self.len - self.pos) as usize);
         if n == 0 {
             return Ok(0);
         }
@@ -481,7 +493,7 @@ pub(crate) fn safe_target(dest: &Path, name: &str) -> Option<PathBuf> {
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
-    if parts.is_empty() || parts.iter().any(|p| *p == "..") || parts[0].contains(':') {
+    if parts.is_empty() || parts.contains(&"..") || parts[0].contains(':') {
         return None;
     }
     Some(parts.iter().fold(dest.to_path_buf(), |acc, p| acc.join(p)))
@@ -499,7 +511,12 @@ pub fn extract(
     if entries.is_empty() {
         return Err(AesError::Structure("没有可解密的条目".into()));
     }
-    let total: u64 = entries.iter().map(|e| e.file_size).max().unwrap_or(1).max(1);
+    let total: u64 = entries
+        .iter()
+        .map(|e| e.file_size)
+        .max()
+        .unwrap_or(1)
+        .max(1);
     std::fs::create_dir_all(dest)?;
 
     let mut source = File::open(archive)?;

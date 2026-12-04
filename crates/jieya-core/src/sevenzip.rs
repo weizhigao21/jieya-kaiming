@@ -263,7 +263,12 @@ fn parse_percents(data: &[u8]) -> Vec<i16> {
     for &b in data {
         if b.is_ascii_digit() {
             let d = (b - b'0') as i16;
-            num = Some(num.unwrap_or(0).saturating_mul(10).saturating_add(d).min(100));
+            num = Some(
+                num.unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add(d)
+                    .min(100),
+            );
         } else if b == b'%' {
             if let Some(v) = num.take() {
                 out.push(v);

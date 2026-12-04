@@ -487,7 +487,10 @@ pub fn detect_name_encoding(archive: &Path, max_entries: usize) -> Option<Encodi
             1.0
         };
         scores.insert(codec, score);
-        clean.insert(codec, fails == 0 && chars > 0 && severe == 0 && rare * 20 <= chars);
+        clean.insert(
+            codec,
+            fails == 0 && chars > 0 && severe == 0 && rare * 20 <= chars,
+        );
     }
 
     let rank = |c: Codec| {
@@ -559,8 +562,7 @@ pub fn detect_name_encoding(archive: &Path, max_entries: usize) -> Option<Encodi
     let margin = rivals
         .iter()
         .copied()
-        .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |a| a.min(v)))
-        )
+        .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |a| a.min(v))))
         .map(|m| m - scores.get(&best).copied().unwrap_or(1.0))
         .unwrap_or(1.0);
 
@@ -676,7 +678,13 @@ fn unique_target(parent: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn bump(result: &mut NameRepair, encodings: &mut HashMap<String, usize>, old: &str, new: &str, label: &str) {
+fn bump(
+    result: &mut NameRepair,
+    encodings: &mut HashMap<String, usize>,
+    old: &str,
+    new: &str,
+    label: &str,
+) {
     result.renamed += 1;
     if !label.is_empty() {
         *encodings.entry(label.to_string()).or_insert(0) += 1;
@@ -745,9 +753,14 @@ fn plan_from_zip(archive: &Path, root: &Path, verdict: Option<&EncodingVerdict>)
     planned
 }
 
-fn from_zip(archive: &Path, root: &Path, result: &mut NameRepair, encodings: &mut HashMap<String, usize>) {
+fn from_zip(
+    archive: &Path,
+    root: &Path,
+    result: &mut NameRepair,
+    encodings: &mut HashMap<String, usize>,
+) {
     let mut planned = plan_from_zip(archive, root, result.verdict.as_ref());
-    planned.sort_by(|a, b| b.depth.cmp(&a.depth)); // 深度降序：先改深层
+    planned.sort_by_key(|p| std::cmp::Reverse(p.depth)); // 深度降序：先改深层
     for item in planned {
         if item.new_name == item.old_name || item.new_name.is_empty() {
             continue;
@@ -762,7 +775,13 @@ fn from_zip(archive: &Path, root: &Path, result: &mut NameRepair, encodings: &mu
             continue;
         };
         if std::fs::rename(&item.path, &target).is_ok() {
-            bump(result, encodings, &item.old_name, &item.new_name, &item.label);
+            bump(
+                result,
+                encodings,
+                &item.old_name,
+                &item.new_name,
+                &item.label,
+            );
         }
     }
 }
@@ -771,10 +790,15 @@ fn from_zip(archive: &Path, root: &Path, result: &mut NameRepair, encodings: &mu
 ///
 /// 必须先收集、再按深度降序处理：边遍历边改名会让父级那一轮拿到旧名，
 /// 接着对旧路径 rename 就会失败（异常被吞掉就是"有些目录没修"）。
-fn from_heuristic(root: &Path, result: &mut NameRepair, encodings: &mut HashMap<String, usize>, limit: usize) {
+fn from_heuristic(
+    root: &Path,
+    result: &mut NameRepair,
+    encodings: &mut HashMap<String, usize>,
+    limit: usize,
+) {
     let mut entries: Vec<(usize, PathBuf)> = Vec::new();
     collect_entries(root, root, &mut entries, limit);
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|e| e.0);
 
     for (_, path) in entries {
         let Some(parent) = path.parent() else {
@@ -893,7 +917,6 @@ mod tests {
     // ---- 端到端：造一个 Shift-JIS 名的 ZIP，磁盘上放 GBK 解出来的乱码名 ----
 
     fn build_zip(path: &Path, entries: &[(&[u8], &[u8])]) -> std::io::Result<()> {
-        use std::io::Write;
         let mut locals: Vec<u8> = Vec::new();
         let mut centrals: Vec<u8> = Vec::new();
         for (raw_name, payload) in entries {
@@ -953,10 +976,11 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "jieya_test_{tag}_{}",
-            std::process::id() as u64 * 1000 + std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64 % 1000)
-                .unwrap_or(0)
+            std::process::id() as u64 * 1000
+                + std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64 % 1000)
+                    .unwrap_or(0)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1043,4 +1067,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

@@ -47,7 +47,8 @@ pub fn sanitize_component(name: &str) -> String {
         "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
         "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
     ];
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || reserved.contains(&lower.as_str()) {
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || reserved.contains(&lower.as_str())
+    {
         return "output".to_string();
     }
     // 盘符逃逸：`C:` 这类
@@ -172,6 +173,7 @@ pub fn staging_root(base_workdir: &Path, anchor: &Path) -> PathBuf {
 ///
 /// 不变式：`plan.out_dir` 的最后一段恒等于包名目录（见 [`archive_dir_name`]），
 /// 内层包因此会在最终产物里留下一级目录，而不是被拍平。
+#[allow(clippy::too_many_arguments)] // 这些参数共同描述一次落点决策，拆结构体反而让调用点更难读
 pub fn plan_output(
     archive: &Path,
     depth: u32,
@@ -186,7 +188,9 @@ pub fn plan_output(
 
     // 嵌套任务永远是中间产物，落在父产物目录内
     if depth > 0 {
-        let base = parent_out.map(|p| p.to_path_buf()).unwrap_or_else(|| workdir.to_path_buf());
+        let base = parent_out
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| workdir.to_path_buf());
         let out = unique_path(&base.join(&name));
         return OutputPlan {
             out_dir: out,
@@ -205,10 +209,14 @@ pub fn plan_output(
         OutputMode::SameDir => {
             let base = anchor.join(&name);
             if overwrite_existing && base.is_dir() {
+                // 覆盖已有目录：先在同级临时目录里解，成功后再合并进去。
+                // 这样任何一步失败时 cleanup(out_dir) 只删临时目录，
+                // 用户原有文件不会被 remove_dir_all 一起带走。
+                let temp = unique_path(&anchor.join(format!(".{name}.jieya_new_{task_id}")));
                 return OutputPlan {
-                    out_dir: base.clone(),
+                    out_dir: temp,
                     final_dir: Some(base),
-                    copy_back: false,
+                    copy_back: true,
                     overwrite: true,
                     warnings: Vec::new(),
                 };
@@ -223,7 +231,10 @@ pub fn plan_output(
             }
         }
         OutputMode::Workdir => {
-            let out_dir = workdir.join(format!("task_{task_id}")).join("out").join(&name);
+            let out_dir = workdir
+                .join(format!("task_{task_id}"))
+                .join("out")
+                .join(&name);
             let final_dir = unique_path(&anchor.join(&name));
             OutputPlan {
                 out_dir,
@@ -233,5 +244,100 @@ pub fn plan_output(
                 warnings: Vec::new(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_anchor(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jieya_output_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() % 1_000_000)
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn overwrite_stages_into_temp_dir_and_merges_after_success() {
+        let anchor = temp_anchor("overwrite");
+        let base = anchor.join("pack");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("keep.txt"), b"keep me").unwrap();
+
+        let plan = plan_output(
+            &anchor.join("pack.zip"),
+            0,
+            7,
+            OutputMode::SameDir,
+            &anchor,
+            None,
+            true,
+            None,
+        );
+
+        // 关键不变式：解压落点不是那个已有目录，而是同级的临时目录
+        assert_ne!(plan.out_dir, base);
+        assert_eq!(plan.final_dir.as_deref(), Some(base.as_path()));
+        assert!(plan.copy_back, "覆盖模式必须走「先临时、后合并」");
+        assert!(!plan.out_dir.exists());
+        assert_eq!(plan.out_dir.parent(), Some(anchor.as_path()));
+
+        let _ = std::fs::remove_dir_all(&anchor);
+    }
+
+    #[test]
+    fn overwrite_without_existing_dir_keeps_direct_output() {
+        let anchor = temp_anchor("fresh");
+        let plan = plan_output(
+            &anchor.join("pack.zip"),
+            0,
+            8,
+            OutputMode::SameDir,
+            &anchor,
+            None,
+            true,
+            None,
+        );
+        assert_eq!(plan.out_dir, anchor.join("pack"));
+        assert!(!plan.copy_back);
+        assert_eq!(plan.final_dir.as_deref(), Some(plan.out_dir.as_path()));
+
+        let _ = std::fs::remove_dir_all(&anchor);
+    }
+
+    #[test]
+    fn failure_cleanup_only_removes_staging_copy() {
+        let anchor = temp_anchor("cleanup");
+        let base = anchor.join("pack");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("keep.txt"), b"keep me").unwrap();
+
+        let plan = plan_output(
+            &anchor.join("pack.zip"),
+            0,
+            9,
+            OutputMode::SameDir,
+            &anchor,
+            None,
+            true,
+            None,
+        );
+
+        // 模拟一次失败的解压：临时目录写了一半，然后 cleanup 删它
+        std::fs::create_dir_all(&plan.out_dir).unwrap();
+        std::fs::write(plan.out_dir.join("garbage.bin"), b"partial").unwrap();
+        let _ = std::fs::remove_dir_all(&plan.out_dir);
+
+        assert!(!plan.out_dir.exists());
+        assert!(base.join("keep.txt").exists(), "用户原有文件必须完好");
+
+        let _ = std::fs::remove_dir_all(&anchor);
     }
 }

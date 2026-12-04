@@ -56,10 +56,7 @@ mod tests {
     use super::*;
 
     fn temp_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "jieya_fp_{tag}_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("jieya_fp_{tag}_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.bin");
         std::fs::write(&path, bytes).unwrap();

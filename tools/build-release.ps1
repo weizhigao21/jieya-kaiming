@@ -1,6 +1,6 @@
 # 打包便携版：dist\解压开镜-<版本>-win64.zip
-# 用法：pwsh tools\build-release.ps1 -Version 0.1.0
-param([string]$Version = "0.1.0")
+# 用法：pwsh tools\build-release.ps1 -Version 0.7.0
+param([string]$Version = "0.7.0")
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent

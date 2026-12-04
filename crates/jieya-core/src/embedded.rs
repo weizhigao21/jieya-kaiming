@@ -98,8 +98,7 @@ fn is_normal_archive(head: &[u8]) -> bool {
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
-    b.get(o..o + 2)
-        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+    b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
@@ -178,7 +177,16 @@ pub fn find_embedded_archive(path: &Path) -> Option<EmbeddedZip> {
 }
 
 fn le_u64(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
+    u64::from_le_bytes([
+        b[o],
+        b[o + 1],
+        b[o + 2],
+        b[o + 3],
+        b[o + 4],
+        b[o + 5],
+        b[o + 6],
+        b[o + 7],
+    ])
 }
 
 fn find_forward(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -304,7 +312,7 @@ fn rar5_main_ok(b: &[u8]) -> bool {
     let Some(htype) = rar5_vint(b, &mut q) else {
         return false;
     };
-    if htype != 1 || hsize < 2 || hsize > 4096 {
+    if htype != 1 || !(2..=4096).contains(&hsize) {
         return false;
     }
     (q as u64).saturating_add(hsize) <= b.len() as u64
@@ -373,9 +381,8 @@ fn zip_from_tail(f: &mut File, size: u64) -> Option<EmbeddedZip> {
         }
         let eocd_abs = tail_start + pos as u64;
 
-        let needs_zip64 = cd_offset32 == u32::MAX as u64
-            || cd_size32 == u32::MAX as u64
-            || count16 == u16::MAX;
+        let needs_zip64 =
+            cd_offset32 == u32::MAX as u64 || cd_size32 == u32::MAX as u64 || count16 == u16::MAX;
         let (count, cd_size, cd_offset, cd_abs) = if needs_zip64 {
             let Some(z) = find_zip64_tail(&tail, pos) else {
                 continue;
@@ -451,12 +458,7 @@ struct EntryRecord {
     local_offset: u64,
 }
 
-fn read_entries(
-    f: &mut File,
-    cd_abs: u64,
-    count: usize,
-    cd_size: u64,
-) -> Option<Vec<EntryRecord>> {
+fn read_entries(f: &mut File, cd_abs: u64, count: usize, cd_size: u64) -> Option<Vec<EntryRecord>> {
     f.seek(SeekFrom::Start(cd_abs)).ok()?;
     let mut buf = vec![0u8; cd_size as usize];
     f.read_exact(&mut buf).ok()?;
@@ -582,8 +584,10 @@ pub fn scan_aes(path: &Path, bounds: &EmbeddedZip) -> Option<Vec<crate::zip_cryp
         f.seek(SeekFrom::Start(data_start)).ok()?;
         let mut head = vec![0u8; salt_size + 2];
         f.read_exact(&mut head).ok()?;
-        f.seek(SeekFrom::Start(data_start + salt_size as u64 + 2 + cipher_size))
-            .ok()?;
+        f.seek(SeekFrom::Start(
+            data_start + salt_size as u64 + 2 + cipher_size,
+        ))
+        .ok()?;
         let mut auth = vec![0u8; crate::zip_crypto::AUTH_SIZE];
         f.read_exact(&mut auth).ok()?;
 
@@ -633,7 +637,7 @@ pub fn inline_sevenz(
 
     // 和落地路径保持一致：内层 7z 的内容解到同名目录（Destiny.7z → Destiny/）
     let stem = bounds.members[0]
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or("inner")
         .trim_end_matches(".7z")
@@ -702,8 +706,17 @@ fn is_inner_archive_name(name: &str) -> bool {
         .map(|e| {
             matches!(
                 e.to_string_lossy().to_ascii_lowercase().as_str(),
-                "7z" | "zip" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "cab" | "iso"
-                    | "wim" | "001"
+                "7z" | "zip"
+                    | "rar"
+                    | "tar"
+                    | "gz"
+                    | "tgz"
+                    | "bz2"
+                    | "xz"
+                    | "cab"
+                    | "iso"
+                    | "wim"
+                    | "001"
             )
         })
         .unwrap_or(false)
@@ -771,7 +784,11 @@ fn try_extract_single(
 
     let name = safe_entry_name(&entry.name)?;
     let output_path = dir.join(name);
-    let total = if entry.method == 8 { entry.usize } else { entry.csize };
+    let total = if entry.method == 8 {
+        entry.usize
+    } else {
+        entry.csize
+    };
     if total == 0 {
         return None;
     }
@@ -779,19 +796,15 @@ fn try_extract_single(
     let result = (|| -> std::io::Result<()> {
         let mut source = File::open(path)?;
         source.seek(SeekFrom::Start(data_start))?;
-        let mut output = std::io::BufWriter::with_capacity(
-            8 * 1024 * 1024,
-            File::create(&output_path)?,
-        );
+        let mut output =
+            std::io::BufWriter::with_capacity(8 * 1024 * 1024, File::create(&output_path)?);
         let mut copied = 0u64;
         let mut buf = vec![0u8; 8 * 1024 * 1024];
         if let Some(cb) = on_progress {
             cb(0);
         }
         let mut reader: Box<dyn Read> = if entry.method == 8 {
-            Box::new(flate2::read::DeflateDecoder::new(
-                source.take(entry.csize),
-            ))
+            Box::new(flate2::read::DeflateDecoder::new(source.take(entry.csize)))
         } else {
             Box::new(source.take(entry.csize))
         };
@@ -1234,7 +1247,7 @@ mod tests {
     fn bare_7z_is_not_treated_as_embedded() {
         let dir = temp_dir("sevenz_bare");
         let p = dir.join("a.7z");
-        std::fs::write(&p, sevenz_with_prefix(&vec![0x17u8; 52], 0)).unwrap();
+        std::fs::write(&p, sevenz_with_prefix(&[0x17u8; 52], 0)).unwrap();
         assert!(find_embedded_archive(&p).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

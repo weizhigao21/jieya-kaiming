@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
 use crate::detect::{self, COMPOUND_ZIP_EXTS, NOT_ARCHIVE_EXTS, VIDEO_EXTS};
@@ -17,6 +17,23 @@ use crate::sevenzip::SevenZip;
 use crate::store::TaskStore;
 use crate::vault::Vault;
 use crate::zip_crypto;
+
+/// 一个任务在管线里的位置。界面靠它画步骤条，不必再去猜文案的意思。
+///
+/// 顺序即先后：探测 → 试密码 → 解压 → 整理 → 完成。可以跳过（不加密就到不了
+/// `Password`），但不会倒退。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// 探测格式/大小，视频壳里定位内嵌包
+    Probe = 0,
+    /// 空密码、历史密码、密码库候选、内置字典
+    Password = 1,
+    /// 真正往磁盘里写数据
+    Extract = 2,
+    /// 修乱码文件名、找内层包、交付到目标目录
+    Tidy = 3,
+    Done = 4,
+}
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -37,6 +54,9 @@ pub enum Event {
     /// 阶段提示（算校验值、试第 N 个密码…）
     Phase {
         task_id: u64,
+        stage: Stage,
+        /// 阶段内进度（0.0~1.0）。试密码时是「已试/总数」，算不出比例时为 None
+        frac: Option<f32>,
         message: String,
     },
     Progress {
@@ -57,6 +77,8 @@ pub enum Event {
         task_id: u64,
         archive: PathBuf,
         reason: String,
+        /// true 表示「只是缺密码」，不是真失败；前端据此弹密码输入而不是画红叉
+        needs_password: bool,
     },
     NestedFound {
         task_id: u64,
@@ -83,6 +105,7 @@ pub struct RunReport {
     pub failed: usize,
     pub skipped: usize,
     pub needs_password: usize,
+    pub cancelled: usize,
     pub warnings: Vec<String>,
 }
 
@@ -105,6 +128,8 @@ pub struct Pipeline {
     destination: Option<PathBuf>,
     /// 用户在界面上手动输入的密码（只对本次运行有效）
     manual_password: Option<String>,
+    /// 界面「取消」按钮置位；7z 与进程内解密会在下一个检查点退出
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Pipeline {
@@ -124,6 +149,7 @@ impl Pipeline {
             skip_done: false,
             destination: None,
             manual_password: None,
+            cancel: None,
         }
     }
 
@@ -138,6 +164,7 @@ impl Pipeline {
             skip_done: false,
             destination: None,
             manual_password: None,
+            cancel: None,
         }
     }
 
@@ -149,6 +176,17 @@ impl Pipeline {
     /// 手动指定一个候选密码（界面输入，优先于密码库候选）
     pub fn set_password(&mut self, password: Option<String>) {
         self.manual_password = password.filter(|p| !p.is_empty());
+    }
+
+    /// 外部取消开关：界面点「取消」时置位，解压/试密码会在检查点退出
+    pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
+        self.cancel = Some(flag);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|f| f.load(AtomicOrdering::Relaxed))
     }
 
     fn persist_create(&self, task: &mut Task, source: &str) {
@@ -222,6 +260,26 @@ impl Pipeline {
         }
 
         while let Some(mut task) = queue.pop_front() {
+            if self.cancelled() {
+                task.status = TaskStatus::Failed;
+                task.error = Some("已取消".into());
+                self.persist_update(&task);
+                report.cancelled += 1;
+                on_event(Event::TaskFailed {
+                    task_id: task.id,
+                    archive: task.archive.clone(),
+                    reason: "已取消".into(),
+                    needs_password: false,
+                });
+                // 队列里还没开始的也一并结掉，别在任务历史里留下 forever pending 的孤儿
+                for mut rest in queue.drain(..) {
+                    rest.status = TaskStatus::Failed;
+                    rest.error = Some("已取消（未开始）".into());
+                    self.persist_update(&rest);
+                    report.cancelled += 1;
+                }
+                break;
+            }
             task.status = TaskStatus::Probing;
             self.persist_update(&task);
             let t0 = std::time::Instant::now();
@@ -257,6 +315,8 @@ impl Pipeline {
             let progress = |pct: u8| {
                 on_event(Event::Phase {
                     task_id: task.id,
+                    stage: Stage::Probe,
+                    frac: Some(pct as f32 / 100.0),
                     message: format!("正在跳过视频头，读取内嵌包… {pct}%"),
                 })
             };
@@ -275,12 +335,7 @@ impl Pipeline {
             let actual: PathBuf = if direct_info.is_some() {
                 task.archive.clone()
             } else {
-                match crate::embedded::prepare(
-                    &task.archive,
-                    &temp_root,
-                    None,
-                    Some(&progress),
-                ) {
+                match crate::embedded::prepare(&task.archive, &temp_root, None, Some(&progress)) {
                     Ok(Some(r)) => {
                         let direct = r.is_direct();
                         let path = r.path().to_path_buf();
@@ -293,6 +348,8 @@ impl Pipeline {
                         }
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Probe,
+                            frac: None,
                             message: if direct {
                                 "已跳过视频头，直接解出内嵌包".into()
                             } else if in_place {
@@ -301,10 +358,7 @@ impl Pipeline {
                                     r.format_label()
                                 )
                             } else {
-                                format!(
-                                    "已识别视频内嵌 {}，正在按真实边界解压",
-                                    r.format_label()
-                                )
+                                format!("已识别视频内嵌 {}，正在按真实边界解压", r.format_label())
                             },
                         });
                         recovered = Some(r);
@@ -333,6 +387,7 @@ impl Pipeline {
                     task_id: task.id,
                     archive: task.archive.clone(),
                     reason,
+                    needs_password: false,
                 });
                 report.failed += 1;
                 report.tasks.push(task);
@@ -340,7 +395,11 @@ impl Pipeline {
             }
 
             // 1. 探测：拿到格式/大小/加密标记，供界面与 zip bomb 判定
-            match direct_info.take().map(Ok).unwrap_or_else(|| probe::probe(&self.sz, &actual)) {
+            match direct_info
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| probe::probe(&self.sz, &actual))
+            {
                 Ok(info) => {
                     on_event(Event::TaskInfo {
                         task_id: task.id,
@@ -359,6 +418,7 @@ impl Pipeline {
                             task_id: task.id,
                             archive: task.archive.clone(),
                             reason,
+                            needs_password: false,
                         });
                         report.failed += 1;
                         report.tasks.push(task);
@@ -374,6 +434,7 @@ impl Pipeline {
                         task_id: task.id,
                         archive: task.archive.clone(),
                         reason: e.to_string(),
+                        needs_password: false,
                     });
                     report.failed += 1;
                     report.tasks.push(task);
@@ -402,13 +463,19 @@ impl Pipeline {
             task.status = TaskStatus::Extracting;
             self.persist_update(&task);
             trace_mark("落点决策完成", &t0);
-            let attempt = self.attempt_extract(
+            let mut attempt = self.attempt_extract(
                 &task,
                 &actual,
                 &plan.out_dir,
                 recovered.as_ref().and_then(|r| r.zip_view()),
                 on_event,
             );
+            // 用户点了取消：不管这次尝试最后返回的是「密码不对」还是
+            // 「解压报错」，都统一按取消处理，别混进失败/待密码统计。
+            // 只有真正解压成功（数据已落盘）才保留成功。
+            if self.cancelled() && !matches!(attempt, Attempt::Success { .. }) {
+                attempt = Attempt::Cancelled;
+            }
             trace_mark("attempt 返回", &t0);
 
             match attempt {
@@ -431,11 +498,7 @@ impl Pipeline {
 
                     // 乱码文件名必须在产物交付/内层探测之前改回来：一旦按乱码名
                     // 交付出去，用户拿到的就是一堆认不出的文件。
-                    let repair = crate::name_repair::repair_tree(
-                        &out_dir,
-                        Some(&actual),
-                        200_000,
-                    );
+                    let repair = crate::name_repair::repair_tree(&out_dir, Some(&actual), 200_000);
                     trace_mark("改名完成", &t0);
                     if repair.renamed > 0 {
                         on_event(Event::NameRepaired {
@@ -459,8 +522,7 @@ impl Pipeline {
                                 task_id: task.id,
                                 archive: nested.clone(),
                             });
-                            let mut child =
-                                Task::new(0, nested, task.depth + 1, Some(task.id));
+                            let mut child = Task::new(0, nested, task.depth + 1, Some(task.id));
                             self.persist_create(&mut child, "");
                             queue.push_back(child);
                         }
@@ -476,18 +538,21 @@ impl Pipeline {
                 }
                 Attempt::NeedsPassword { last_msg } => {
                     task.status = TaskStatus::NeedsPassword;
-                    task.error = Some(if last_msg.is_empty() {
-                        "需要密码（候选全部未命中）".into()
+                    // 统一中文前缀：前端和小窗都靠这句话判断「缺密码」，
+                    // 7z 的英文原始输出不能拿来当唯一依据。
+                    let reason = if last_msg.is_empty() {
+                        "需要密码（自动尝试的候选都不对）".to_string()
                     } else {
-                        last_msg
-                    });
+                        format!("需要密码（自动尝试的候选都不对）：{last_msg}")
+                    };
+                    task.error = Some(reason.clone());
                     report.needs_password += 1;
-                    let reason = task.error.clone().unwrap_or_default();
                     self.persist_update(&task);
                     on_event(Event::TaskFailed {
                         task_id: task.id,
                         archive: task.archive.clone(),
                         reason,
+                        needs_password: true,
                     });
                 }
                 Attempt::Failed { msg } => {
@@ -498,6 +563,7 @@ impl Pipeline {
                         task_id: task.id,
                         archive: task.archive.clone(),
                         reason: msg,
+                        needs_password: false,
                     });
                     report.failed += 1;
                 }
@@ -505,7 +571,14 @@ impl Pipeline {
                     task.status = TaskStatus::Failed;
                     task.error = Some("已取消".into());
                     self.persist_update(&task);
-                    report.failed += 1;
+                    report.cancelled += 1;
+                    // 告诉界面这张卡的状态，不然会一直停在「解压中」
+                    on_event(Event::TaskFailed {
+                        task_id: task.id,
+                        archive: task.archive.clone(),
+                        reason: "已取消".into(),
+                        needs_password: false,
+                    });
                 }
             }
 
@@ -656,6 +729,9 @@ impl Pipeline {
         zip_view: Option<&crate::embedded::EmbeddedZip>,
         on_event: &F,
     ) -> Attempt {
+        if self.cancelled() {
+            return Attempt::Cancelled;
+        }
         let file_name = task
             .archive
             .file_name()
@@ -676,7 +752,10 @@ impl Pipeline {
         let vault_candidates = self
             .vault
             .as_ref()
-            .and_then(|v| v.candidates_for(&source, self.cfg.max_password_attempts).ok())
+            .and_then(|v| {
+                v.candidates_for(&source, self.cfg.max_password_attempts)
+                    .ok()
+            })
             .unwrap_or_default();
         let candidates = build_candidates(&file_name, &source, &vault_candidates);
 
@@ -733,7 +812,10 @@ impl Pipeline {
                     msg: "内嵌包只能进程内解密，不能交给 7z（它看不到 mp4 前缀之后的数据）".into(),
                 };
             }
-            match self.sz.extract(archive, out_dir, pwd, Some(&progress), None) {
+            match self
+                .sz
+                .extract(archive, out_dir, pwd, Some(&progress), self.cancel.clone())
+            {
                 Ok((code, text)) => {
                     trace_mark("7z 解压返回", &t_at);
                     let (ok, wrong_pw, msg) = probe::classify_extract(code, &text);
@@ -758,14 +840,18 @@ impl Pipeline {
                 }
                 Err(e) => {
                     cleanup(out_dir);
-                    Attempt::Failed {
-                        msg: format!("解压失败：{e}"),
+                    if matches!(e, Error::Cancelled) {
+                        Attempt::Cancelled
+                    } else {
+                        Attempt::Failed {
+                            msg: format!("解压失败：{e}"),
+                        }
                     }
                 }
             }
         };
 
-        // 7z 专用快筛：纯 Rust 直接读第一个加密条目，不启动 7z 进程。
+        // 7z 专用快筛：纯 Rust 直接读一个加密条目，不启动 7z 进程。
         // 只验证密码；命中后仍交给 7z 正式解压。
         let is_7z = task
             .info
@@ -775,12 +861,35 @@ impl Pipeline {
                     && (i.flag_encrypted || i.needs_password_for_listing)
             })
             .unwrap_or(false);
-        if is_7z {
+        // 进程内校验只有在条目不大时才划算：sevenz-rust2 是单线程解码，
+        // 实测 1.4 GB 要 15 秒（94 MB/s）；同样的包让 7z 自己 `t` 一遍
+        // 只要 0.86 秒（AES-NI + 多线程），密码错了 30 ms 就报。所以条目
+        // 超过这个尺寸就绕开进程内快筛，交给后面 `7z t` 那条路。
+        const INPROC_PROBE_MAX: u64 = 8 * 1024 * 1024;
+        let probe_entry_size = task.info.as_ref().and_then(|i| {
+            i.entries
+                .iter()
+                .filter(|e| e.encrypted && !e.is_dir && e.size > 0)
+                .map(|e| e.size)
+                .min()
+        });
+        let inproc_ok = probe_entry_size
+            .map(|s| s <= INPROC_PROBE_MAX)
+            .unwrap_or(true);
+        if is_7z && inproc_ok {
             let mut fast_ok = true;
-            match fastprobe::verify(archive, "") {
+            // 头部加密的包：头部能解开就等于密码对，别去解包体
+            let header_only = task
+                .info
+                .as_ref()
+                .map(|i| i.needs_password_for_listing)
+                .unwrap_or(false);
+            match fastprobe::verify(archive, "", header_only) {
                 fastprobe::Probe::Match => {
                     on_event(Event::Phase {
                         task_id: task.id,
+                        stage: Stage::Extract,
+                        frac: None,
                         message: "Rust 快筛：空密码通过".into(),
                     });
                     return extract_pwd("");
@@ -790,6 +899,8 @@ impl Pipeline {
                     fast_ok = false;
                     on_event(Event::Phase {
                         task_id: task.id,
+                        stage: Stage::Password,
+                        frac: None,
                         message: format!("Rust 快筛不支持（{msg}），回退 7z"),
                     });
                 }
@@ -800,16 +911,20 @@ impl Pipeline {
                 let threads = probe_threads();
                 on_event(Event::Phase {
                     task_id: task.id,
+                    stage: Stage::Password,
+                    frac: None,
                     message: format!(
                         "Rust 7z 快筛：{} 个候选，{} 线程",
                         candidates.len(),
                         threads
                     ),
                 });
-                match fastprobe::probe_candidates(archive, candidates, threads) {
+                match fastprobe::probe_candidates(archive, candidates, threads, header_only) {
                     fastprobe::Batch::Found(pwd) => {
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Extract,
+                            frac: None,
                             message: "Rust 快筛命中，开始整包解压".into(),
                         });
                         return extract_pwd(&pwd);
@@ -823,12 +938,16 @@ impl Pipeline {
                     fastprobe::Batch::Unsupported(msg) => {
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Password,
+                            frac: None,
                             message: format!("Rust 快筛不支持（{msg}），回退 7z"),
                         });
                     }
                     fastprobe::Batch::Failed(msg) => {
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Password,
+                            frac: None,
                             message: format!("Rust 快筛失败（{msg}），回退 7z"),
                         });
                     }
@@ -866,6 +985,8 @@ impl Pipeline {
                     rarprobe::Probe::Match => {
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Extract,
+                            frac: None,
                             message: "RAR 进程内快筛：空密码通过".into(),
                         });
                         return extract_pwd("");
@@ -875,6 +996,8 @@ impl Pipeline {
                         fast_ok = false;
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Password,
+                            frac: None,
                             message: format!("RAR 进程内快筛不支持（{msg}），回退 7z"),
                         });
                     }
@@ -888,6 +1011,8 @@ impl Pipeline {
                 let threads = probe_threads();
                 on_event(Event::Phase {
                     task_id: task.id,
+                    stage: Stage::Password,
+                    frac: None,
                     message: format!(
                         "RAR 进程内快筛：{} 个候选（前 4 个串行，其余 {} 线程）",
                         candidates.len(),
@@ -899,6 +1024,8 @@ impl Pipeline {
                         trace_mark("候选快筛命中", &t_at);
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Extract,
+                            frac: None,
                             message: "RAR 快筛命中，开始整包解压".into(),
                         });
                         return extract_pwd(&pwd);
@@ -912,12 +1039,16 @@ impl Pipeline {
                     rarprobe::Batch::Unsupported(msg) => {
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Password,
+                            frac: None,
                             message: format!("RAR 进程内快筛不支持（{msg}），回退 7z"),
                         });
                     }
                     rarprobe::Batch::Failed(msg) => {
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Password,
+                            frac: None,
                             message: format!("RAR 进程内快筛失败（{msg}），回退 7z"),
                         });
                     }
@@ -939,6 +1070,8 @@ impl Pipeline {
             let threads = probe_threads();
             on_event(Event::Phase {
                 task_id: task.id,
+                stage: Stage::Password,
+                frac: None,
                 message: format!(
                     "并行列目录试密码：{} 个候选，{} 线程",
                     candidates.len(),
@@ -949,6 +1082,8 @@ impl Pipeline {
             if let Some(pwd) = found {
                 on_event(Event::Phase {
                     task_id: task.id,
+                    stage: Stage::Extract,
+                    frac: None,
                     message: "候选密码命中（目录已解开），开始整包解压".into(),
                 });
                 return extract_pwd(&pwd);
@@ -961,9 +1096,9 @@ impl Pipeline {
             }
         }
 
-        // 非 ZIP 的加密包：先用 `7z t` 只测第一个条目，并行排除错误密码。
-        // 7zAES 的 KDF 很贵，串行整包解一次 0.2~0.3s；`t` 单条目约 0.07~0.1s，
-        // 多进程并行后候选密码的吞吐能翻几倍。
+        // 非 ZIP 的加密包：先用 `7z t` 只测一个条目，并行排除错误密码。
+        // 挑条目要挑最小的——7z 要把它整条解完才能判 CRC，1.4 GB 的条目
+        // 一条就要 0.9 秒，小条目几十毫秒。
         let test_entry = task
             .info
             .as_ref()
@@ -971,7 +1106,8 @@ impl Pipeline {
             .and_then(|i| {
                 i.entries
                     .iter()
-                    .find(|e| e.encrypted && !e.is_dir && e.size > 0)
+                    .filter(|e| e.encrypted && !e.is_dir && e.size > 0)
+                    .min_by_key(|e| e.size)
                     .map(|e| e.path.clone())
             });
 
@@ -989,6 +1125,8 @@ impl Pipeline {
                     let threads = probe_threads();
                     on_event(Event::Phase {
                         task_id: task.id,
+                        stage: Stage::Password,
+                        frac: None,
                         message: format!(
                             "并行试密码：{} 个候选，{} 线程",
                             candidates.len(),
@@ -1000,6 +1138,8 @@ impl Pipeline {
                     if let Some(pwd) = found {
                         on_event(Event::Phase {
                             task_id: task.id,
+                            stage: Stage::Extract,
+                            frac: None,
                             message: "候选密码命中，开始整包解压".into(),
                         });
                         return extract_pwd(&pwd);
@@ -1015,6 +1155,9 @@ impl Pipeline {
         }
 
         while index < attempts.len() {
+            if self.cancelled() {
+                return Attempt::Cancelled;
+            }
             let pwd = attempts[index].clone();
             index += 1;
 
@@ -1044,9 +1187,15 @@ impl Pipeline {
                 if zip_crypto::verify(entries, &pwd) {
                     on_event(Event::Phase {
                         task_id,
+                        stage: Stage::Extract,
+                        frac: None,
                         message: format!(
                             "AES 校验通过，进程内解密（{}）",
-                            if pwd.is_empty() { "空密码" } else { "候选密码" }
+                            if pwd.is_empty() {
+                                "空密码"
+                            } else {
+                                "候选密码"
+                            }
                         ),
                     });
 
@@ -1063,6 +1212,8 @@ impl Pipeline {
                                 Ok(n) => {
                                     on_event(Event::Phase {
                                         task_id,
+                                        stage: Stage::Tidy,
+                                        frac: None,
                                         message: format!(
                                             "内层 7z 直解完成，{n} 个文件（中间包未落地）"
                                         ),
@@ -1108,6 +1259,8 @@ impl Pipeline {
                             cleanup(out_dir);
                             on_event(Event::Phase {
                                 task_id,
+                                stage: Stage::Extract,
+                                frac: None,
                                 message: format!("AES 结构未完全识别，回落 7z（{msg}）"),
                             });
                         }
@@ -1128,6 +1281,8 @@ impl Pipeline {
             if !pwd.is_empty() && total > 0 {
                 on_event(Event::Phase {
                     task_id,
+                    stage: Stage::Password,
+                    frac: Some(index.saturating_sub(1) as f32 / total as f32),
                     message: format!(
                         "正在试候选密码 {}/{}：{}",
                         index.saturating_sub(1),
@@ -1137,7 +1292,10 @@ impl Pipeline {
                 });
             }
 
-            match self.sz.extract(archive, out_dir, &pwd, Some(&progress), None) {
+            match self
+                .sz
+                .extract(archive, out_dir, &pwd, Some(&progress), self.cancel.clone())
+            {
                 Ok((code, text)) => {
                     let (ok, wrong_pw, msg) = probe::classify_extract(code, &text);
                     if ok {
@@ -1160,9 +1318,7 @@ impl Pipeline {
                 }
                 Err(e) => {
                     cleanup(out_dir);
-                    return Attempt::Failed {
-                        msg: e.to_string(),
-                    };
+                    return Attempt::Failed { msg: e.to_string() };
                 }
             }
         }
@@ -1294,21 +1450,13 @@ impl Pipeline {
         for t in tasks {
             let root = match t.parent_id.and_then(|pid| roots.get(&pid)) {
                 Some(parent_root) => parent_root.clone(),
-                None => t
-                    .archive
-                    .parent()
-                    .unwrap_or(Path::new(""))
-                    .to_path_buf(),
+                None => t.archive.parent().unwrap_or(Path::new("")).to_path_buf(),
             };
             roots.insert(t.id, root);
         }
         let source_root = match task.parent_id.and_then(|pid| roots.get(&pid)) {
             Some(parent_root) => parent_root.clone(),
-            None => task
-                .archive
-                .parent()
-                .unwrap_or(Path::new(""))
-                .to_path_buf(),
+            None => task.archive.parent().unwrap_or(Path::new("")).to_path_buf(),
         };
 
         // 收集同层、同源目录、已完成的兄弟任务产物里的同组分卷
@@ -1323,7 +1471,9 @@ impl Pipeline {
             if roots.get(&other.id) != Some(&source_root) {
                 continue;
             }
-            let Some(out_dir) = &other.out_dir else { continue };
+            let Some(out_dir) = &other.out_dir else {
+                continue;
+            };
             for member in crate::walk::iter_files(out_dir) {
                 if let Some((member_base, member_index)) = detect::volume_info(&member) {
                     if member_base == base && member_index != 1 {
@@ -1339,17 +1489,17 @@ impl Pipeline {
                 continue; // 同名组有歧义时不混用
             }
             let source = &paths[0];
-            let target = task.archive.parent().unwrap_or(Path::new("")).join(
-                source.file_name().unwrap_or_default(),
-            );
+            let target = task
+                .archive
+                .parent()
+                .unwrap_or(Path::new(""))
+                .join(source.file_name().unwrap_or_default());
             if source == &target || target.exists() {
                 continue;
             }
             let linked = std::fs::hard_link(source, &target).is_ok();
-            if !linked {
-                if std::fs::copy(source, &target).is_err() {
-                    continue;
-                }
+            if !linked && std::fs::copy(source, &target).is_err() {
+                continue;
             }
             let _ = vol_index;
             created.push(target);
@@ -1433,20 +1583,18 @@ fn probe_threads() -> usize {
         .clamp(1, 16)
 }
 
-/// 同卷 rename，跨卷复制后删除源
+/// 同卷 rename，跨卷复制后删除源。
+///
+/// 只删 `src` 本身，绝不动 `src` 的父目录：覆盖模式会把临时目录放在用户
+/// 源目录旁边，删父目录等于把用户文件一起带走。
 fn deliver(src: &Path, dst: &Path) {
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if output::same_volume(src, dst) {
-        if std::fs::rename(src, dst).is_ok() {
-            if let Some(parent) = src.parent() {
-                let _ = std::fs::remove_dir_all(parent);
-            }
-            return;
-        }
+    if output::same_volume(src, dst) && std::fs::rename(src, dst).is_ok() {
+        return;
     }
-    // 复制失败只记警告，不影响任务成功（警告汇总在后续阶段接入）
+    // 目标已存在时 rename 会失败，走复制合并（覆盖同名文件）再删临时源
     if copy_tree(src, dst).is_ok() {
         let _ = std::fs::remove_dir_all(src);
     }
@@ -1465,4 +1613,47 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jieya_pipeline_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() % 1_000_000)
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 覆盖模式的核心保证：合并进已有目录后，旧文件保留、同名文件更新，
+    /// 临时源被删掉，而父目录（用户源目录）绝不能被动。
+    #[test]
+    fn deliver_merges_into_existing_dir_and_keeps_user_files() {
+        let root = temp_root("deliver");
+        let src = root.join("staging");
+        let dst = root.join("final");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(src.join("sub").join("b.txt"), b"b").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+
+        deliver(&src, &dst);
+
+        assert!(!src.exists(), "临时源应在交付后删除");
+        assert!(root.exists(), "父目录绝不能被删");
+        assert_eq!(std::fs::read(dst.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("sub").join("b.txt")).unwrap(), b"b");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

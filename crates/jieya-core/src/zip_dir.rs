@@ -39,7 +39,8 @@ pub fn u16_at(b: &[u8], o: usize) -> Option<u16> {
 }
 
 pub fn u32_at(b: &[u8], o: usize) -> Option<u32> {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    b.get(o..o + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn find_eocd(f: &mut File) -> Option<(u64, u64, u16)> {
@@ -103,7 +104,9 @@ pub fn read_entries(path: &Path) -> Option<Vec<DirEntry>> {
         }
         let name_start = pos + 46;
         let name_raw = buf.get(name_start..name_start + nlen)?.to_vec();
-        let extra = buf.get(name_start + nlen..name_start + nlen + xlen)?.to_vec();
+        let extra = buf
+            .get(name_start + nlen..name_start + nlen + xlen)?
+            .to_vec();
         out.push(DirEntry {
             flags,
             method,

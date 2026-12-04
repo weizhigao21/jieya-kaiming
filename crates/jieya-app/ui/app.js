@@ -109,12 +109,43 @@ function renderDetail(card) {
   if (d.message) row("信息", d.message, true);
   if (d.outDir) row("输出", d.outDir, true);
 
+  // 待密码的顶层包：直接在这里补密码继续，不用重新拖一次
+  const needPwd = d.statusKind === "warn" && d.archive && d.depth === 0;
   box.innerHTML = `
     <div class="dname">${esc(baseName(d.archive))}</div>
     <div class="dpath">${esc(d.archive)}</div>
-    <div class="dgrid">${rows.join("")}</div>`;
+    <div class="dgrid">${rows.join("")}</div>
+    ${needPwd ? `<div class="pwdbox"><input id="detail-pwd" type="password" placeholder="输入密码后回车" autocomplete="off" /><button id="detail-unlock" class="btn primary sm">解锁</button></div>` : ""}`;
   openBtn.classList.toggle("hidden", !d.outDir);
   openBtn.onclick = () => d.outDir && invoke("reveal", { path: d.outDir }).catch(() => {});
+
+  if (needPwd) {
+    const input = box.querySelector("#detail-pwd");
+    const retry = () => {
+      const pwd = input.value.trim();
+      if (!pwd) { toast("密码不能为空"); input.focus(); return; }
+      removeCard(card);
+      start([d.archive], null, pwd);
+    };
+    box.querySelector("#detail-unlock").onclick = retry;
+    input.onkeydown = (e) => {
+      if (e.key === "Enter") { e.preventDefault(); retry(); }
+    };
+    setTimeout(() => input.focus(), 0);
+  }
+}
+
+function removeCard(card) {
+  for (const [key, c] of taskCards) {
+    if (c === card) taskCards.delete(key);
+  }
+  card.el.remove();
+  if (selectedId != null && !taskCards.has(selectedId)) {
+    selectedId = null;
+    renderDetail(null);
+  }
+  updateTaskCount();
+  if (!taskCards.size) $("#empty").classList.remove("hidden");
 }
 
 function selectCard(id) {
@@ -167,6 +198,7 @@ function cardFor(id, archive, depth) {
       archive: archive || "",
       depth: depth || 0,
       statusText: "排队中",
+      statusKind: "",
       format: "",
       size: 0,
       total: 0,
@@ -191,6 +223,7 @@ function setState(card, kind, text, statusText) {
   card.status.textContent = text;
   card.status.className = "tstatus" + (kind === "done" ? " ok" : kind === "failed" ? " bad" : kind === "warn" ? " warn" : "");
   card.data.statusText = statusText || text;
+  card.data.statusKind = kind;
 }
 
 function handleEvent(ev) {
@@ -199,6 +232,7 @@ function handleEvent(ev) {
 
   if (ev.kind === "summary") {
     busy = false;
+    $("#btn-cancel").classList.add("hidden");
     if (ev.error) {
       setStatus("出错：" + ev.error, "bad");
       $("#run-state").textContent = "出错";
@@ -208,12 +242,13 @@ function handleEvent(ev) {
     const parts = [];
     if (ev.extracted) parts.push(`解压 ${ev.extracted} 个`);
     if (ev.needsPassword) parts.push(`待密码 ${ev.needsPassword} 个`);
+    if (ev.cancelled) parts.push(`已取消 ${ev.cancelled} 个`);
     if (ev.failed) parts.push(`失败 ${ev.failed} 个`);
     if (ev.skipped) parts.push(`跳过 ${ev.skipped} 个`);
     const text = parts.length ? parts.join("，") : "没有可处理的压缩包";
     $("#summary").classList.remove("hidden");
     $("#summary-text").textContent = `${text} · 用时 ${(ev.elapsedMs / 1000).toFixed(1)} 秒`;
-    $("#run-state").textContent = ev.failed ? "有失败" : "已完成";
+    $("#run-state").textContent = ev.failed ? "有失败" : ev.cancelled ? "已取消" : "已完成";
     setStatus("就绪", ev.failed ? "bad" : "ok");
     return;
   }
@@ -285,7 +320,17 @@ function handleEvent(ev) {
       break;
     }
     case "failed": {
-      const pwd = ev.reason && ev.reason.includes("密码");
+      const cancelled = ev.reason && ev.reason.includes("已取消");
+      if (cancelled) {
+        setState(card, "", "已取消", "已取消");
+        card.bar.classList.add("cancelled");
+        card.meta.textContent = "已取消";
+        d.message = "已取消";
+        resolvedCount++;
+        updateStats();
+        break;
+      }
+      const pwd = ev.needsPassword === true || (ev.reason && ev.reason.includes("密码"));
       setState(card, pwd ? "warn" : "failed", pwd ? "待密码" : "失败", pwd ? "待密码" : "失败");
       card.bar.classList.add("failed");
       card.meta.textContent = ev.reason || "";
@@ -312,27 +357,40 @@ async function start(paths, destination, password) {
   busy = true;
   if (quickMode) {
     quickDest = destination || quickDest || null;
-    quickStarted = 0;
-    quickDone = 0;
     quickTasks.clear();
     quickFailures = [];
     quickOut = null;
     quickClosing = false;
+    clearTimeout(quickCloseTimer);
+    quickRunning = true;
+    quickBeganAt = Date.now();
+    quickLastEvent = quickBeganAt;
+    quickLastPct = 0;
+    quickTopTotal = paths.length;
+    quickTopStarted = 0;
+    quickDoneTop = 0;
+    // 还没收到 started 事件，先挂一个占位任务，让步骤条从第一步亮起来
+    quickCur = { id: -1, archive: paths[0] || "", depth: 0, stage: 0, frac: 0, failed: false };
+    quickLastError = "";
     $("#quick-name").textContent = paths.length > 1 ? `${paths.length} 个压缩包` : baseName(paths[0]);
-    $("#quick-count").textContent = "";
+    $("#quick-count").textContent = paths.length > 1 ? `共 ${paths.length} 个包` : "";
     $("#quick-meta").textContent = "等待开始";
     $("#quick-status").className = "";
     $("#quick-status").textContent = "正在启动…";
     $("#quick-note").textContent = "";
     $("#quick-percent").textContent = "0%";
+    $("#quick-elapsed").textContent = "0.0 秒";
     $("#quick-fill").className = "quick-fill";
-    $("#quick-fill").style.width = "0";
+    $("#quick-fill").style.width = "0%";
     $("#quick-pwd").classList.add("hidden");
     $("#quick-foot").classList.add("hidden");
     $("#quick-open").classList.add("hidden");
+    quickRender();
+    quickFit();
   }
   $("#summary").classList.add("hidden");
   $("#run-state").textContent = "进行中";
+  $("#btn-cancel").classList.remove("hidden");
   resetRun();
   setStatus("正在解压…", "run");
   try {
@@ -341,8 +399,18 @@ async function start(paths, destination, password) {
     await invoke("start_extract", { paths, destination: destination || null, password: password || null, onEvent: channel });
   } catch (e) {
     busy = false;
+    $("#btn-cancel").classList.add("hidden");
     setStatus("就绪", "bad");
     toast(String(e));
+    if (quickMode) {
+      // 启动失败也要落到小窗上，不然进度条会永远停在第一步
+      quickRunning = false;
+      $("#quick-status").className = "bad";
+      $("#quick-status").textContent = "启动失败";
+      $("#quick-note").textContent = String(e).replace(/\s+/g, " ").slice(0, 140);
+      quickRender();
+      quickFit();
+    }
   }
 }
 
@@ -354,6 +422,7 @@ async function pick(folder) {
 }
 
 function clearTasks() {
+  if (busy) { toast("正在解压，结束后再清空"); return; }
   $("#tasks").innerHTML = "";
   taskCards.clear();
   selectedId = null;
@@ -412,9 +481,18 @@ function short7z(v) {
 }
 
 function applyEnv(info) {
-  $("#env").textContent = `v${info.version} · ${info.sevenzipOk ? "7z 就绪" : "7z 缺失"}`;
+  const ok = !!info.sevenzipOk;
+  $("#env").textContent = `v${info.version} · ${ok ? "7z 就绪" : "7z 缺失"}`;
   if ($("#env-version")) $("#env-version").textContent = "v" + info.version;
-  if ($("#env-7z")) $("#env-7z").textContent = info.sevenzipOk ? short7z(info.sevenzipVersion) : "未找到";
+  const el = $("#env-7z");
+  if (el) {
+    el.textContent = ok ? short7z(info.sevenzipVersion) : "未检测到 · 去安装";
+    el.classList.toggle("missing", !ok);
+    el.title = ok ? (info.sevenzipVersion || "") : "点击打开 7-Zip 官网下载";
+    el.onclick = ok
+      ? null
+      : () => invoke("open_sevenzip_site").catch((e) => toast(String(e)));
+  }
   workdirForOpen = (info.settings && info.settings.workdir) || info.dataDir || "";
   if ($("#env-workdir")) {
     $("#env-workdir").textContent = workdirForOpen || "—";
@@ -460,6 +538,17 @@ async function loadVault() {
       row.children[1].textContent = r.source || "-";
       row.children[2].textContent = r.hitCount ?? 0;
       row.children[3].onclick = async () => {
+        const btn = row.children[3];
+        // 密码删了就找不回来：两段式确认，防手滑
+        if (btn.dataset.armed !== "1") {
+          btn.dataset.armed = "1";
+          btn.textContent = "确认删除";
+          setTimeout(() => {
+            btn.dataset.armed = "0";
+            btn.textContent = "删除";
+          }, 2500);
+          return;
+        }
         try {
           await invoke("vault_delete", { id: r.id });
           loadVault();
@@ -535,10 +624,29 @@ async function scanClean() {
   } catch (e) { toast(String(e)); }
 }
 
+let pruneArmed = false;
+let pruneTimer = null;
+
 async function pruneClean() {
   const checked = Array.from(document.querySelectorAll("#clean-list input[type=checkbox]:checked"))
     .map((c) => cleanItems[Number(c.dataset.idx)]);
   if (!checked.length) { toast("先勾选要清理的项"); return; }
+  const btn = $("#btn-clean-prune");
+  const reset = () => {
+    pruneArmed = false;
+    clearTimeout(pruneTimer);
+    btn.textContent = "清理勾选项";
+  };
+  // 删除是不可逆的：第一次点击只上膛，第二次才真删
+  if (!pruneArmed) {
+    pruneArmed = true;
+    btn.textContent = `确认删除 ${checked.length} 项？`;
+    toast("只删暂存残留，不动原始压缩包；再点一次确认");
+    clearTimeout(pruneTimer);
+    pruneTimer = setTimeout(reset, 4000);
+    return;
+  }
+  reset();
   const allowUnsafe = checked.some((i) => !i.safe);
   try {
     const res = await invoke("cleanup_prune", {
@@ -562,19 +670,54 @@ function openClean() {
 }
 
 // ---------------- 右键小窗模式 ----------------
+// 进度不是「一条百分比」：一个包拆成 5 步，进度 = 已完成步骤的权重 + 当前步骤内的比例。
+// 7z 只给解压阶段的百分比，探测/试密码/整理阶段没有数字，用流动条纹表示「在跑，只是算不出比例」。
+const QUICK_STAGE_TEXT = ["正在读取压缩包信息", "正在查找密码", "正在解压", "正在整理输出", "完成"];
+// 每一步在总进度里占据的区间（百分比）
+const QUICK_STAGE_START = [0, 8, 25, 90, 100];
+const QUICK_STAGE_END = [8, 25, 90, 100, 100];
+
 let quickMode = false;
 let quickOut = null;
 let quickDest = null;
 let quickClosing = false;
-let quickStarted = 0;
-let quickDone = 0;
 const quickTasks = new Map();
 let quickFailures = [];
+
+let quickRunning = false;
+let quickBeganAt = 0;
+let quickLastEvent = 0;
+let quickLastPct = 0;
+let quickTopTotal = 0;
+let quickTopStarted = 0;
+let quickDoneTop = 0;
+let quickCur = null;
+let quickTickTimer = null;
+let quickHover = false;
+let quickCloseTimer = null;
+let quickLastError = "";
+
+function fmtElapsed(sec) {
+  const s = Math.max(0, sec || 0);
+  if (s < 60) return s.toFixed(1) + " 秒";
+  return `${Math.floor(s / 60)} 分 ${String(Math.round(s % 60)).padStart(2, "0")} 秒`;
+}
 
 function closeQuick() {
   if (quickClosing) return;
   quickClosing = true;
+  clearTimeout(quickCloseTimer);
+  if (quickTickTimer) { clearInterval(quickTickTimer); quickTickTimer = null; }
   invoke("close_window").catch(() => {});
+}
+
+/// 成功收尾后自动关窗；鼠标还停在上面就往后拖，别在用户眼皮底下消失
+function scheduleQuickClose(ms) {
+  clearTimeout(quickCloseTimer);
+  quickCloseTimer = setTimeout(() => {
+    if (quickHover) { scheduleQuickClose(1200); return; }
+    closeQuick();
+  }, ms);
 }
 
 function showQuickControls() {
@@ -584,15 +727,133 @@ function showQuickControls() {
 }
 
 function showQuickPassword(note) {
-  $("#quick-status").className = "bad";
-  $("#quick-status").textContent = "需要密码";
-  $("#quick-note").textContent = note || "这个压缩包有密码，输入后点解锁";
+  if (note) $("#quick-note").textContent = note;
   $("#quick-pwd").classList.remove("hidden");
-  showQuickControls();
+  // 密码框和底部按钮同时出现会把小窗撑开，密码优先
+  $("#quick-foot").classList.add("hidden");
   setTimeout(() => $("#quick-pwd-input").focus(), 0);
 }
 
-function quickMeta(ev) {
+function quickTask(id, archive, depth) {
+  let t = quickTasks.get(id);
+  if (!t) {
+    t = { id, archive: archive || "", depth: depth || 0, stage: 0, frac: 0, failed: false };
+    quickTasks.set(id, t);
+  }
+  if (archive) t.archive = archive;
+  if (depth != null) t.depth = depth;
+  return t;
+}
+
+/// 步骤只前进不后退：乱序或重试都不会把步骤条拽回去
+function quickStageTo(t, stage, frac) {
+  if (!t) return;
+  if (stage > t.stage) {
+    t.stage = stage;
+    t.frac = frac || 0;
+  } else if (stage === t.stage && typeof frac === "number" && frac > (t.frac || 0)) {
+    t.frac = frac;
+  }
+}
+
+function quickTaskPct(t) {
+  if (!t) return 0;
+  if (t.stage >= 4) return 100;
+  const a = QUICK_STAGE_START[t.stage];
+  const b = QUICK_STAGE_END[t.stage];
+  const f = Math.max(0, Math.min(1, t.frac || 0));
+  return a + (b - a) * f;
+}
+
+/// 多包：已完成包数 + 当前包比例；收尾（内层包、改名）时压到 99%，不谎报 100
+function quickOverall() {
+  const total = Math.max(1, quickTopTotal, quickTopStarted);
+  const cur = quickCur;
+  let curFrac = 0;
+  if (cur && cur.depth === 0 && cur.stage < 4) curFrac = quickTaskPct(cur) / 100;
+  let pct = ((quickDoneTop + curFrac) / total) * 100;
+  if (quickRunning && pct > 99) pct = 99;
+  quickLastPct = Math.max(quickLastPct, pct);
+  return quickLastPct;
+}
+
+function quickRender() {
+  const t = quickCur;
+  const stage = t ? t.stage : 0;
+  const failed = !!(t && t.failed);
+
+  const items = $("#quick-steps").children;
+  for (let i = 0; i < items.length; i++) {
+    let cls = "qstep";
+    if (failed && i === stage) cls += " bad";
+    else if (!failed && t && t.warn && i === stage) cls += " warn";
+    else if (stage >= 4 || i < stage) cls += " done";
+    else if (i === stage) cls += " active";
+    items[i].className = cls;
+  }
+
+  const pct = quickOverall();
+  const fill = $("#quick-fill");
+  const running = quickRunning && !failed;
+  const warn = !!(t && t.warn) && !failed;
+  const doneAll = !quickRunning && !failed && !warn && quickLastPct >= 99.5;
+  fill.style.width = pct.toFixed(1) + "%";
+  // 解压阶段有真实百分比；其余阶段没有，用条纹动画表示仍在推进
+  fill.classList.toggle("busy", running && stage !== 2);
+  fill.classList.toggle("done", doneAll);
+  fill.classList.toggle("warn", !running && warn);
+  fill.classList.toggle("bad", !running && failed);
+
+  const percent = $("#quick-percent");
+  // 数字跟着失败走：条停在多少，右边就写多少，两处对得上
+  percent.classList.toggle("bad", !running && failed);
+  // 没话可说时至少交代一句解到哪，别留一行空白
+  const note = $("#quick-note");
+  if (running && !note.textContent.trim() && quickDest) {
+    note.textContent = "输出到 " + quickDest;
+  }
+  if (!quickRunning && !failed && quickLastPct >= 99.5) percent.textContent = "100%";
+  else if (!failed && t && t.stage >= 3) percent.textContent = "收尾中";
+  else percent.textContent = Math.round(pct) + "%";
+}
+
+/// 按实际内容量窗口高度：不预留下半屏空白，密码框 / 底部按钮出现时才长高
+let quickFitH = 0;
+function quickFit() {
+  const body = document.getElementById("quick-body");
+  const head = document.querySelector(".quick-head");
+  const foot = document.getElementById("quick-foot");
+  if (!body || !head) return;
+  const cs = getComputedStyle(body);
+  const gap = parseFloat(cs.rowGap) || 0;
+  const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  let h = 0;
+  let n = 0;
+  for (const el of body.children) {
+    if (el.classList.contains("hidden")) continue;
+    h += el.offsetHeight;
+    n++;
+  }
+  const bodyH = pad + h + Math.max(0, n - 1) * gap;
+  const footH = foot && !foot.classList.contains("hidden") ? foot.offsetHeight : 0;
+  const rounded = Math.round((head.offsetHeight + bodyH + footH) / 2) * 2;
+  if (Math.abs(rounded - quickFitH) < 2) return;
+  quickFitH = rounded;
+  invoke("resize_quick", { height: rounded }).catch(() => {});
+}
+
+/// 250ms 一次：哪怕没有新事件，用时也在走——这是「没卡死」最直接的证据
+function quickTick() {
+  if (!quickBeganAt) return;
+  $("#quick-elapsed").textContent = fmtElapsed((Date.now() - quickBeganAt) / 1000);
+  if (!quickRunning) return;
+  if (Date.now() - quickLastEvent > 6000) {
+    const stage = quickCur ? quickCur.stage : 0;
+    $("#quick-status").textContent = (QUICK_STAGE_TEXT[stage] || "处理中") + " · 仍在进行";
+  }
+}
+
+function quickMeta(ev, nested) {
   const bits = [];
   if (ev.format) bits.push(ev.format);
   if (ev.archiveSize) bits.push(fmtBytes(ev.archiveSize));
@@ -600,133 +861,275 @@ function quickMeta(ev) {
   if (ev.files != null) bits.push(ev.files + " 个文件");
   if (ev.volumes > 1) bits.push(ev.volumes + " 卷");
   if (ev.encrypted) bits.push("加密");
-  $("#quick-meta").textContent = bits.join(" · ") || "正在读取压缩包…";
+  const text = bits.join(" · ") || "正在读取压缩包…";
+  $("#quick-meta").textContent = (nested ? "内层 · " : "") + text;
+}
+
+/// 把内核的工程话术翻成人话；返回 null 表示纯技术细节，不上界面（只留在 ui.log 思路里）
+function quickParsePhase(msg) {
+  let m;
+  if ((m = msg.match(/正在跳过视频头.*?(\d+)\s*%/))) {
+    return { stage: 0, frac: +m[1] / 100, status: "正在定位视频里的内嵌包", note: `正在从视频中定位内嵌压缩包 ${m[1]}%` };
+  }
+  if (/空密码通过|无需密码/.test(msg)) {
+    return { stage: 2, frac: 0, status: "无需密码，开始解压", note: "" };
+  }
+  if ((m = msg.match(/正在试候选密码\s*(\d+)\s*\/\s*(\d+)/))) {
+    return {
+      stage: 1,
+      frac: +m[1] / Math.max(1, +m[2]),
+      status: `正在尝试第 ${m[1]}/${m[2]} 个密码`,
+      note: "密码来自密码库、文件名与历史记录，逐个校验",
+    };
+  }
+  if (/命中|校验通过|密码正确/.test(msg)) {
+    return { stage: 2, frac: 0, status: "密码正确，开始解压", note: "" };
+  }
+  if ((m = msg.match(/(\d+)\s*个候选/))) {
+    return {
+      stage: 1,
+      frac: 0,
+      status: "正在查找密码",
+      note: `正在逐个校验 ${m[1]} 个已记录的候选密码`,
+    };
+  }
+  if ((m = msg.match(/内层\s*7z\s*直解完成[，,]?\s*(\d+)\s*个文件/))) {
+    return { stage: 3, frac: 0, status: "正在整理输出", note: `内层包已直接解出 ${m[1]} 个文件` };
+  }
+  if (/直解完成/.test(msg)) {
+    return { stage: 3, frac: 0, status: "正在整理输出", note: "内层包已解出" };
+  }
+  if (/已识别视频内嵌|已跳过视频头/.test(msg)) {
+    return { stage: 2, frac: 0, status: "已识别内嵌包，开始解压", note: "" };
+  }
+  if (/回退 7z|不支持|结构未完全识别|快筛失败/.test(msg)) {
+    return null;
+  }
+  if (/解压|解密/.test(msg)) {
+    return { stage: 2, frac: 0 };
+  }
+  return null;
 }
 
 function updateQuick(ev) {
   const fill = $("#quick-fill");
   const status = $("#quick-status");
-  const percent = $("#quick-percent");
   const note = $("#quick-note");
+  quickLastEvent = Date.now();
 
-  if (ev.kind === "summary") {
-    busy = false;
-    $("#quick-count").textContent = ev.elapsedMs
-      ? `${quickDone}/${quickStarted} · ${(ev.elapsedMs / 1000).toFixed(1)} 秒`
-      : "";
-    if (ev.error) {
-      fill.className = "quick-fill bad";
-      fill.style.width = "100%";
-      percent.textContent = "—";
-      status.className = "bad";
-      status.textContent = "出错";
-      note.textContent = ev.error;
-      showQuickControls();
-      return;
-    }
-    const parts = [];
-    if (ev.extracted) parts.push(`解压 ${ev.extracted} 个`);
-    if (ev.needsPassword) parts.push(`待密码 ${ev.needsPassword} 个`);
-    if (ev.failed) parts.push(`失败 ${ev.failed} 个`);
-    if (ev.skipped) parts.push(`跳过 ${ev.skipped} 个`);
-    const ok = ev.extracted > 0 && !ev.failed && !ev.needsPassword;
-    status.textContent = parts.length ? parts.join("，") : "没有可处理的压缩包";
-    status.className = ok ? "ok" : "bad";
-    fill.className = "quick-fill" + (ok ? " done" : " bad");
-    fill.style.width = "100%";
-    percent.textContent = ok ? "100%" : "—";
-
-    if (ev.needsPassword && !quickFailures.length) {
-      for (const archive of quickTasks.values()) quickFailures.push({ archive });
-    }
-    if (ok) {
-      $("#quick-pwd").classList.add("hidden");
-      $("#quick-open").classList.add("hidden");
-      $("#quick-foot").classList.add("hidden");
-      setTimeout(closeQuick, 1500);
-    } else if (quickFailures.length) {
-      showQuickPassword(note.textContent || "有压缩包需要密码");
-    } else {
-      showQuickControls();
-    }
-    return;
-  }
+  if (ev.kind === "summary") { quickFinish(ev); return; }
 
   if (ev.kind === "warning") {
-    note.textContent = ev.message || "有分卷缺失，已跳过";
+    note.textContent = String(ev.message || "有分卷缺失，已跳过").replace(/\s+/g, " ").slice(0, 140);
     return;
   }
   if (ev.kind === "renamed") {
-    note.textContent = `已修正 ${ev.count} 个乱码文件名` + (ev.encoding ? `（${ev.encoding}）` : "");
+    note.textContent = `修正了 ${ev.count} 个乱码文件名` + (ev.encoding ? `（${ev.encoding}）` : "");
+    quickCur = quickTask(ev.taskId);
+    quickStageTo(quickCur, 3);
+    status.className = "";
+    status.textContent = "正在整理输出";
+    quickRender();
     return;
   }
   if (ev.kind === "nested") {
-    note.textContent = "发现内层包：" + baseName(ev.archive || "");
+    note.textContent = `内层还有压缩包：${baseName(ev.archive || "")}，接着解`;
+    quickCur = quickTask(ev.taskId);
+    quickStageTo(quickCur, 3);
+    quickRender();
     return;
   }
   if (ev.taskId == null) return;
 
+  const t = quickTask(ev.taskId, ev.archive, ev.depth);
+
   switch (ev.kind) {
     case "started": {
-      quickStarted++;
-      quickTasks.set(ev.taskId, ev.archive || "");
-      $("#quick-name").textContent = baseName(ev.archive || "") || "解压中…";
-      $("#quick-count").textContent = `${quickStarted} 个任务`;
-      $("#quick-meta").textContent = "正在读取压缩包…";
-      fill.className = "quick-fill";
-      fill.style.width = "0";
-      percent.textContent = "0%";
+      quickRunning = true;
+      if (!quickBeganAt) quickBeganAt = Date.now();
+      t.stage = 0;
+      t.frac = 0;
+      t.failed = false;
+      t.warn = false;
+      quickCur = t;
       status.className = "";
-      status.textContent = "正在解压";
+      status.textContent = "正在读取压缩包信息";
       note.textContent = "";
       $("#quick-pwd").classList.add("hidden");
       $("#quick-open").classList.add("hidden");
       $("#quick-foot").classList.add("hidden");
+      if (t.depth === 0) {
+        quickTopStarted++;
+        $("#quick-name").textContent = baseName(t.archive) || "解压中…";
+        $("#quick-count").textContent = quickTopTotal > 1 ? `第 ${quickTopStarted}/${quickTopTotal} 个包` : "";
+        $("#quick-meta").textContent = "正在读取压缩包…";
+      } else {
+        $("#quick-count").textContent = `内层 · 第 ${t.depth + 1} 层`;
+        $("#quick-meta").textContent = `内层包：${baseName(t.archive)}`;
+      }
+      quickFit();
       break;
     }
-    case "info":
-      quickMeta(ev);
+    case "info": {
+      quickStageTo(t, ev.encrypted ? 1 : 2);
+      quickMeta(ev, t.depth > 0);
+      status.className = "";
+      status.textContent = ev.encrypted ? "压缩包已加密，开始查找密码" : "开始解压";
       break;
-    case "phase":
-      note.textContent = ev.message || "处理中…";
-      status.textContent = "处理中";
+    }
+    case "phase": {
+      const info = quickParsePhase(ev.message || "");
+      // 内核给了结构化阶段就优先用：文案只负责说人话，步骤由 stage 决定
+      const stage = typeof ev.stage === "number" ? ev.stage : info ? info.stage : null;
+      const frac = typeof ev.frac === "number" ? ev.frac : info ? info.frac : 0;
+      if (stage != null) quickStageTo(t, stage, frac);
+      if (info) {
+        if (info.status) {
+          status.className = "";
+          status.textContent = info.status;
+        }
+        if (info.note != null) note.textContent = info.note;
+      }
       break;
-    case "progress":
-      fill.style.width = Math.min(100, ev.percent) + "%";
-      percent.textContent = `${ev.percent}%`;
-      status.textContent = "解压中";
+    }
+    case "progress": {
+      const pct = Math.min(100, Math.max(0, ev.percent || 0));
+      t.stage = 2;
+      t.frac = Math.max(t.frac || 0, pct / 100);
+      status.className = "";
+      status.textContent = "正在解压";
       break;
-    case "done":
-      quickDone++;
-      quickOut = ev.outDir || quickOut;
-      fill.className = "quick-fill done";
-      fill.style.width = "100%";
-      percent.textContent = "100%";
+    }
+    case "done": {
+      t.stage = 4;
+      t.frac = 1;
+      t.failed = false;
+      t.warn = false;
+      if (t.depth === 0) {
+        quickDoneTop++;
+        quickOut = ev.outDir || quickOut;
+      }
       status.className = "ok";
       status.textContent = "完成";
       note.textContent = "→ " + (ev.outDir || "");
-      $("#quick-count").textContent = `${quickDone}/${quickStarted} 个任务`;
+      quickFit();
       break;
+    }
+    case "skipped": {
+      t.stage = 4;
+      if (t.depth === 0) quickDoneTop++;
+      status.className = "";
+      status.textContent = "已跳过";
+      note.textContent = ev.reason || "";
+      break;
+    }
     case "failed": {
-      const archive = quickTasks.get(ev.taskId) || "";
       const raw = ev.reason || "失败";
-      const isPwd = /密码|password/i.test(raw);
-      const reason = isPwd
-        ? "压缩包已加密，输入正确密码后重试"
-        : raw.replace(/\s+/g, " ").slice(0, 180);
-      fill.className = "quick-fill bad";
-      status.className = "bad";
+      const isPwd = ev.needsPassword === true || /密码|password/i.test(raw);
+      t.failed = !isPwd;
+      t.warn = isPwd;
+      quickCur = t;
+      status.className = isPwd ? "warn" : "bad";
       status.textContent = isPwd ? "需要密码" : "失败";
-      note.textContent = reason;
-      quickOut = null;
-      if (isPwd && archive && !quickFailures.some((f) => f.archive === archive)) {
-        quickFailures.push({ archive });
+      note.textContent = isPwd
+        ? "压缩包已加密，自动尝试的密码都不对，请输入密码后解锁"
+        : raw.replace(/\s+/g, " ").slice(0, 140);
+      if (!isPwd) quickLastError = raw.replace(/\s+/g, " ").trim();
+      if (isPwd) {
+        if (t.archive && !quickFailures.some((f) => f.archive === t.archive)) {
+          quickFailures.push({ archive: t.archive });
+        }
+        showQuickPassword();
+      } else {
+        if (!quickDoneTop) quickOut = null;
+        showQuickControls();
       }
-      if (isPwd) showQuickPassword(reason);
-      else showQuickControls();
+      quickFit();
       break;
     }
   }
+  quickRender();
+}
+
+function quickFinish(ev) {
+  busy = false;
+  quickRunning = false;
+  const fill = $("#quick-fill");
+  const status = $("#quick-status");
+  const percent = $("#quick-percent");
+  const note = $("#quick-note");
+
+  const elapsedSec = ev.elapsedMs
+    ? ev.elapsedMs / 1000
+    : (quickBeganAt ? (Date.now() - quickBeganAt) / 1000 : 0);
+  $("#quick-elapsed").textContent = fmtElapsed(elapsedSec);
+  quickBeganAt = 0;   // 结束后冻结用时，别让心跳把它改回墙上时钟
+
+  const parts = [];
+  if (ev.extracted) parts.push(`解压 ${ev.extracted} 个`);
+  if (ev.needsPassword) parts.push(`待密码 ${ev.needsPassword} 个`);
+  if (ev.failed) parts.push(`失败 ${ev.failed} 个`);
+  if (ev.skipped) parts.push(`跳过 ${ev.skipped} 个`);
+  const detail = parts.join("，") || "没有可处理的压缩包";
+
+  if (ev.error) {
+    if (quickCur) { quickCur.failed = true; quickCur.warn = false; }
+    quickRender();
+    percent.textContent = "—";
+    status.className = "bad";
+    status.textContent = "出错";
+    note.textContent = String(ev.error).replace(/\s+/g, " ").slice(0, 160);
+    showQuickControls();
+    quickFit();
+    return;
+  }
+
+  // 待密码：不是失败，停在这儿等用户输入，窗口不自动关
+  if (ev.needsPassword) {
+    if (quickCur) { quickCur.warn = true; quickCur.failed = false; }
+    quickRender();
+    percent.textContent = "—";
+    status.className = "warn";
+    status.textContent = "等待密码";
+    note.textContent = ev.needsPassword > 1
+      ? `${ev.needsPassword} 个包要密码，输入一次后继续`
+      : "自动尝试的密码都不对，输入密码后继续";
+    if (!quickFailures.length) {
+      for (const t of quickTasks.values()) {
+        if (t.archive) quickFailures.push({ archive: t.archive });
+      }
+    }
+    showQuickPassword();
+    quickFit();
+    return;
+  }
+
+  if (!ev.failed) {
+    if (quickCur) { quickCur.stage = 4; quickCur.failed = false; quickCur.warn = false; }
+    quickLastPct = 100;
+    quickRender();
+    fill.style.width = "100%";
+    percent.textContent = "100%";
+    status.className = "ok";
+    status.textContent = "全部完成";
+    note.textContent = detail;
+    $("#quick-count").textContent = quickTopTotal > 1 ? `${quickDoneTop}/${quickTopTotal} 个包` : "";
+    $("#quick-pwd").classList.add("hidden");
+    showQuickControls();
+    quickFit();
+    scheduleQuickClose(5000);
+    return;
+  }
+
+  if (quickCur) { quickCur.failed = true; quickCur.warn = false; }
+  quickRender();
+  percent.classList.add("bad");
+  percent.textContent = Math.round(quickLastPct) + "%";
+  status.className = "bad";
+  status.textContent = ev.extracted > 0 ? "部分失败" : "失败";
+  note.textContent = quickLastError || detail;
+  showQuickControls();
+  quickFit();
 }
 
 function retryQuick(ev) {
@@ -737,12 +1140,11 @@ function retryQuick(ev) {
   if (!targets.length) return;
   $("#quick-pwd").classList.add("hidden");
   $("#quick-pwd-input").value = "";
-  quickStarted = 0;
-  quickDone = 0;
   quickTasks.clear();
   quickFailures = [];
   quickOut = null;
   quickClosing = false;
+  clearTimeout(quickCloseTimer);
   busy = false;
   start(targets, quickDest, pwd);
 }
@@ -756,11 +1158,21 @@ async function initQuick() {
   };
   document.addEventListener("keydown", (e) => {
     // 选择目录的浮层开着时，Esc 只关浮层，别把整个小窗关掉
-    if (e.key === "Escape" && quickMode && $("#dirpick").classList.contains("hidden")) closeQuick();
+    if (e.key === "Escape" && quickMode && $("#dirpick").classList.contains("hidden")) {
+      // 解压中按 Esc（比如想取消密码输入）不能直接杀进程
+      if (quickRunning) { toast("正在解压，完成后会自动关闭"); return; }
+      closeQuick();
+    }
   });
   $("#quick-pwd").onsubmit = retryQuick;
+  // 鼠标悬停时不自动关窗，交给用户自己决定什么时候关
+  $("#quick").addEventListener("mouseenter", () => { quickHover = true; });
+  $("#quick").addEventListener("mouseleave", () => { quickHover = false; });
+  if (quickTickTimer) clearInterval(quickTickTimer);
+  quickTickTimer = setInterval(quickTick, 250);
   // 等窗口缩成小窗再显示，避免先闪出主界面
   await invoke("enter_quick").catch(() => {});
+  quickFit();
 }
 
 async function revealWindow() {
@@ -771,6 +1183,7 @@ async function revealWindow() {
 
 // ---------------- 绑定 ----------------
 function initWindowControls() {
+  let closeArmed = false;
   document.querySelectorAll("[data-win]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -780,6 +1193,11 @@ function initWindowControls() {
       } else if (act === "max") {
         await invoke("win_toggle_max").catch(() => {});
         syncWinMax();
+      } else if (busy && !closeArmed) {
+        // 解压中误点关闭会中断任务并可能留下半成品：先提示，3 秒内再点才真关
+        closeArmed = true;
+        toast("正在解压，再点一次关闭将中断");
+        setTimeout(() => { closeArmed = false; }, 3000);
       } else {
         invoke("close_window").catch(() => {});
       }
@@ -816,6 +1234,25 @@ function initUi() {
   $("#btn-files").onclick = () => pick(false);
   $("#btn-folder").onclick = () => pick(true);
   $("#btn-save-settings").onclick = saveSettings;
+
+  $("#btn-pick-7z").onclick = async () => {
+    try {
+      const p = await invoke("pick_sevenzip");
+      if (p) $("#set-sevenzip").value = p;
+    } catch (e) { toast(String(e)); }
+  };
+  $("#btn-pick-workdir").onclick = async () => {
+    try {
+      const p = await invoke("pick_folder");
+      if (p) $("#set-workdir").value = p;
+    } catch (e) { toast(String(e)); }
+  };
+  $("#btn-cancel").onclick = async () => {
+    try {
+      await invoke("cancel_extract");
+      toast("正在取消…");
+    } catch (e) { toast(String(e)); }
+  };
 
   // 「更多」菜单：把密码库/清理/设置收进一个入口
   const moreBtn = $("#btn-more");
@@ -908,6 +1345,8 @@ function initUi() {
   // 已有实例在跑时，右键菜单新起的进程会把参数转发到这里，不必再等一次冷启动
   if (window.__TAURI__.event) {
     window.__TAURI__.event.listen("external-args", async () => {
+      // 第二个实例转发过来时，主窗口可能是最小化的，先拉起来再处理
+      await revealWindow();
       const ext = await invoke("take_external").catch(() => null);
       if (!ext || !ext.paths || !ext.paths.length) return;
       handleExternal(ext.paths, ext.pick);
@@ -920,6 +1359,37 @@ function initDirPicker() {
   $("#dp-cancel").onclick = () => cancelDirPicker();
   $("#dp-close").onclick = () => cancelDirPicker();
   $("#dp-sys").onclick = pickWithSystemDialog;
+
+  const showNewRow = (show) => {
+    $("#dp-newrow").classList.toggle("hidden", !show);
+    if (show) setTimeout(() => $("#dp-newname").focus(), 0);
+  };
+  $("#dp-new").onclick = () => showNewRow(true);
+  $("#dp-newcancel").onclick = () => showNewRow(false);
+  const createDir = async () => {
+    const name = $("#dp-newname").value.trim();
+    if (!name) return;
+    try {
+      const p = await invoke("create_dir", { parent: dpCurrent, name });
+      $("#dp-newname").value = "";
+      showNewRow(false);
+      await loadDir(p);
+      toast("已创建并进入新文件夹");
+    } catch (e) { toast(String(e)); }
+  };
+  $("#dp-newok").onclick = createDir;
+  $("#dp-newname").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+      createDir();
+    } else if (e.key === "Escape") {
+      // 只收起「新建」行，不要把整个目录选择器关掉
+      e.stopPropagation();
+      showNewRow(false);
+    }
+  });
+
   $("#dp-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -962,7 +1432,11 @@ async function openDirPicker(paths) {
 
 async function hideDirPicker() {
   $("#dirpick").classList.add("hidden");
-  if (quickMode) await invoke("exit_picker").catch(() => {});
+  if (quickMode) {
+    await invoke("exit_picker").catch(() => {});
+    quickFitH = 0;   // 目录选择器改过窗口尺寸，这里强制重算
+    quickFit();
+  }
 }
 
 // 取消选目录：小窗不能停在「正在启动…」上干等，给一句明确的状态

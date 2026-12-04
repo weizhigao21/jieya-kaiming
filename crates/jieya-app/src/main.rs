@@ -17,6 +17,8 @@ use tauri::{Emitter, Manager, State};
 struct AppState {
     cfg: Mutex<Config>,
     running: Arc<AtomicBool>,
+    /// 界面「取消」按钮置位；pipeline 在检查点退出
+    cancel: Arc<AtomicBool>,
     config_path: PathBuf,
     /// 启动时从命令行带进来的路径（右键菜单会传 "%1"）
     initial_paths: Vec<String>,
@@ -89,7 +91,7 @@ fn load_settings() -> (Config, Settings) {
     let mut cfg = Config::create(None, None).unwrap_or_else(|_| {
         // 7z 找不到也要让界面能开：给一个占位路径，用户可在设置里改
         let mut c = Config {
-            sevenzip_path: PathBuf::from(r"C:\APP\7Z\7-Zip\7z.exe"),
+            sevenzip_path: PathBuf::from("7z.exe"),
             workdir: std::env::temp_dir().join("jieya_workspace"),
             vault_path: Vault::default_path(),
             max_depth: 5,
@@ -146,8 +148,18 @@ fn event_json(ev: &Event) -> Value {
             "archiveSize": archive_size, "total": total_uncompressed,
             "files": file_count, "encrypted": encrypted, "volumes": volumes
         }),
-        Event::Phase { task_id, message } => {
-            json!({ "kind": "phase", "taskId": task_id, "message": message })
+        Event::Phase {
+            task_id,
+            stage,
+            frac,
+            message,
+        } => {
+            json!({
+                "kind": "phase", "taskId": task_id,
+                "stage": *stage as u8,
+                "frac": frac,
+                "message": message
+            })
         }
         Event::Progress { task_id, percent } => {
             json!({ "kind": "progress", "taskId": task_id, "percent": percent })
@@ -164,9 +176,11 @@ fn event_json(ev: &Event) -> Value {
             task_id,
             archive,
             reason,
+            needs_password,
         } => json!({
             "kind": "failed", "taskId": task_id,
-            "archive": archive.to_string_lossy(), "reason": reason
+            "archive": archive.to_string_lossy(), "reason": reason,
+            "needsPassword": needs_password
         }),
         Event::TaskSkipped {
             task_id,
@@ -232,7 +246,9 @@ fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<Value
 fn pick_inputs(folder: bool) -> Vec<String> {
     let dialog = rfd::FileDialog::new().add_filter(
         "压缩包",
-        &["zip", "rar", "7z", "cbz", "cbr", "tar", "gz", "bz2", "xz", "cab", "iso", "001"],
+        &[
+            "zip", "rar", "7z", "cbz", "cbr", "tar", "gz", "bz2", "xz", "cab", "iso", "001",
+        ],
     );
     if folder {
         dialog
@@ -258,6 +274,34 @@ fn pick_folder(window: tauri::WebviewWindow) -> Option<String> {
         .set_parent(&window)
         .pick_folder()
         .map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_sevenzip(window: tauri::WebviewWindow) -> Option<String> {
+    rfd::FileDialog::new()
+        .set_parent(&window)
+        .add_filter("7z.exe", &["exe"])
+        .pick_file()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+/// 没装 7-Zip 时，环境面板点一下直接去官网（只开固定地址，不接受任意 URL）
+#[tauri::command]
+fn open_sevenzip_site() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", "https://www.7-zip.org/"])
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows".into())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -315,13 +359,21 @@ struct DirListing {
 #[tauri::command]
 fn list_dirs(path: Option<String>) -> DirListing {
     let roots = drive_roots();
-    let roots_s: Vec<String> = roots.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    let roots_s: Vec<String> = roots
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
     let target = path
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(read_last_dest)
-        .unwrap_or_else(|| roots.first().cloned().unwrap_or_else(|| PathBuf::from("C:\\")));
+        .unwrap_or_else(|| {
+            roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("C:\\"))
+        });
 
     let mut items: Vec<DirItem> = Vec::new();
     let mut error = None;
@@ -357,6 +409,31 @@ fn list_dirs(path: Option<String>) -> DirListing {
         roots: roots_s,
         error,
     }
+}
+
+/// 在指定父目录下新建一个文件夹（目录选择器用）。
+/// 只接受单层名字：带分隔符或 `..` 的一律拒绝，避免从界面越出当前目录。
+#[tauri::command]
+fn create_dir(parent: String, name: String) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("文件夹名不能为空".into());
+    }
+    if name.chars().any(|c| {
+        matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+    }) {
+        return Err("文件夹名包含 Windows 不允许的字符".into());
+    }
+    let parent = PathBuf::from(parent);
+    if !parent.is_dir() {
+        return Err("当前路径不是有效目录".into());
+    }
+    let target = parent.join(name);
+    if target.exists() {
+        return Err("同名文件或文件夹已存在".into());
+    }
+    std::fs::create_dir(&target).map_err(|e| format!("创建失败: {e}"))?;
+    Ok(target.to_string_lossy().to_string())
 }
 
 /// 给界面的一排快捷落点：包所在目录 / 上次目录 / 桌面 / 下载（去重后最多 6 个）
@@ -404,7 +481,10 @@ fn dest_options(paths: Vec<String>) -> Vec<Value> {
         if items.len() >= 6 {
             break;
         }
-        let label = format!("{} 盘", root.to_string_lossy().chars().next().unwrap_or('C'));
+        let label = format!(
+            "{} 盘",
+            root.to_string_lossy().chars().next().unwrap_or('C')
+        );
         add(&label, root, &mut items, &mut seen);
     }
 
@@ -430,10 +510,10 @@ fn enter_picker(window: tauri::WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 fn exit_picker(window: tauri::WebviewWindow) -> Result<(), String> {
     window
-        .set_min_size(Some(tauri::LogicalSize::new(520.0, 280.0)))
+        .set_min_size(Some(tauri::LogicalSize::new(580.0, 190.0)))
         .map_err(|e| e.to_string())?;
     window
-        .set_size(tauri::LogicalSize::new(600.0, 310.0))
+        .set_size(tauri::LogicalSize::new(640.0, 210.0))
         .map_err(|e| e.to_string())?;
     window.set_resizable(false).map_err(|e| e.to_string())?;
     let _ = window.center();
@@ -458,7 +538,11 @@ fn pick_backup() -> Option<String> {
 }
 
 #[tauri::command]
-fn vault_export(state: State<'_, AppState>, dest: String, password: String) -> Result<Value, String> {
+fn vault_export(
+    state: State<'_, AppState>,
+    dest: String,
+    password: String,
+) -> Result<Value, String> {
     let cfg = state.cfg.lock().map_err(|e| e.to_string())?.clone();
     let vault = Vault::open(&cfg.vault_path).map_err(|e| e.to_string())?;
     let r = jieya_core::export_vault(
@@ -475,15 +559,28 @@ fn vault_export(state: State<'_, AppState>, dest: String, password: String) -> R
 }
 
 #[tauri::command]
-fn vault_import(state: State<'_, AppState>, src: String, password: String) -> Result<Value, String> {
+fn vault_import(
+    state: State<'_, AppState>,
+    src: String,
+    password: String,
+) -> Result<Value, String> {
     let cfg = state.cfg.lock().map_err(|e| e.to_string())?.clone();
     let vault = Vault::open(&cfg.vault_path).map_err(|e| e.to_string())?;
-    let r = jieya_core::import_vault(&vault, Path::new(&src), &password)
-        .map_err(|e| e.to_string())?;
+    let r =
+        jieya_core::import_vault(&vault, Path::new(&src), &password).map_err(|e| e.to_string())?;
     Ok(json!({
         "path": r.path.to_string_lossy(), "added": r.added, "merged": r.merged,
         "total": r.total, "exportedAt": r.exported_at
     }))
+}
+
+#[tauri::command]
+fn cancel_extract(state: State<'_, AppState>) -> Result<(), String> {
+    if !state.running.load(Ordering::SeqCst) {
+        return Err("当前没有正在运行的任务".into());
+    }
+    state.cancel.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
@@ -497,12 +594,11 @@ fn start_extract(
     if state.running.swap(true, Ordering::SeqCst) {
         return Err("已有任务正在运行，等它结束再试".into());
     }
-    let cfg = state
-        .cfg
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone();
+    let cfg = state.cfg.lock().map_err(|e| e.to_string())?.clone();
     let running = state.running.clone();
+    let cancel = state.cancel.clone();
+    // 上一轮如果点过取消，重新开始前必须复位
+    cancel.store(false, Ordering::SeqCst);
 
     // 记住这次落点，右键「解压到上次目录」下次才有东西可用
     if let Some(dest) = destination.as_deref() {
@@ -512,7 +608,12 @@ fn start_extract(
     std::thread::spawn(move || {
         let mut pipeline = Pipeline::new(cfg);
         pipeline.skip_done = pipeline.cfg.skip_done;
-        pipeline.set_destination(destination.filter(|d| !d.trim().is_empty()).map(PathBuf::from));
+        pipeline.set_cancel(cancel.clone());
+        pipeline.set_destination(
+            destination
+                .filter(|d| !d.trim().is_empty())
+                .map(PathBuf::from),
+        );
         pipeline.set_password(password.filter(|p| !p.is_empty()));
         let progress_channel = on_event.clone();
         let on = |ev: Event| {
@@ -527,6 +628,7 @@ fn start_extract(
                 "extracted": report.extracted,
                 "failed": report.failed,
                 "needsPassword": report.needs_password,
+                "cancelled": report.cancelled,
                 "skipped": report.skipped,
                 "elapsedMs": started.elapsed().as_millis() as u64,
             }),
@@ -638,14 +740,18 @@ fn cleanup_scan(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn cleanup_prune(state: State<'_, AppState>, allowUnsafe: bool, paths: Vec<String>) -> Result<Value, String> {
+fn cleanup_prune(
+    state: State<'_, AppState>,
+    allow_unsafe: bool,
+    paths: Vec<String>,
+) -> Result<Value, String> {
     let cfg = state.cfg.lock().map_err(|e| e.to_string())?.clone();
     let store = TaskStore::open(&cfg.vault_path).ok();
     let mut leftovers = cleanup::scan(&cfg.workdir, store.as_ref(), 500_000);
     if !paths.is_empty() {
         leftovers.retain(|l| paths.iter().any(|p| Path::new(p) == l.path));
     }
-    let (freed, errors) = cleanup::prune(&leftovers, &cfg.workdir, allowUnsafe);
+    let (freed, errors) = cleanup::prune(&leftovers, &cfg.workdir, allow_unsafe);
     Ok(json!({ "freed": freed, "errors": errors }))
 }
 
@@ -719,16 +825,26 @@ fn show_window(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn enter_quick(window: tauri::WebviewWindow) -> Result<(), String> {
+    // 高度按内容量：前端量完首屏再调 resize_quick，这里给一个紧凑的兜底值
     window
-        .set_min_size(Some(tauri::LogicalSize::new(520.0, 280.0)))
+        .set_min_size(Some(tauri::LogicalSize::new(580.0, 190.0)))
         .map_err(|e| e.to_string())?;
     window
-        .set_size(tauri::LogicalSize::new(600.0, 310.0))
+        .set_size(tauri::LogicalSize::new(640.0, 210.0))
         .map_err(|e| e.to_string())?;
     let _ = window.set_resizable(false);
     let _ = window.set_maximizable(false);
     let _ = window.center();
     Ok(())
+}
+
+/// 小窗按内容长高：密码框、底部按钮只在需要时占位置，不预留空白
+#[tauri::command]
+fn resize_quick(window: tauri::WebviewWindow, height: f64) -> Result<(), String> {
+    let h = height.clamp(190.0, 460.0).round();
+    window
+        .set_size(tauri::LogicalSize::new(640.0, h))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -770,7 +886,8 @@ fn install_menu() -> Result<String, String> {
     for key in [MENU_KEY, MENU_BG_KEY] {
         let _ = reg(&["delete", key, "/f"]);
     }
-    for (key, arg) in [(MENU_FILE_KEY, "%1")] {
+    {
+        let (key, arg) = (MENU_FILE_KEY, "%1");
         // 旧的单条命令值要删掉，否则菜单不会展开成子菜单；
         // 整棵 shell 子树一起清，免得旧版本留下的条目混在新菜单里
         let _ = reg(&["delete", &format!("{key}\\command"), "/f"]);
@@ -781,16 +898,37 @@ fn install_menu() -> Result<String, String> {
 
         let here = format!("{key}\\shell\\01here");
         reg(&["add", &here, "/ve", "/d", "解压到当前目录", "/f"])?;
-        reg(&["add", &format!("{here}\\command"), "/ve", "/d", &format!("\"{exe}\" \"{arg}\""), "/f"])?;
+        reg(&[
+            "add",
+            &format!("{here}\\command"),
+            "/ve",
+            "/d",
+            &format!("\"{exe}\" \"{arg}\""),
+            "/f",
+        ])?;
 
         let pick = format!("{key}\\shell\\03pick");
         reg(&["add", &pick, "/ve", "/d", "选择目录解压…", "/f"])?;
-        reg(&["add", &format!("{pick}\\command"), "/ve", "/d", &format!("\"{exe}\" --pick-dir \"{arg}\""), "/f"])?;
+        reg(&[
+            "add",
+            &format!("{pick}\\command"),
+            "/ve",
+            "/d",
+            &format!("\"{exe}\" --pick-dir \"{arg}\""),
+            "/f",
+        ])?;
 
         // 「解压到上次目录」：点开就开始，连对话框都不用等
         let last = format!("{key}\\shell\\02last");
         reg(&["add", &last, "/ve", "/d", "解压到上次目录", "/f"])?;
-        reg(&["add", &format!("{last}\\command"), "/ve", "/d", &format!("\"{exe}\" --last-dir \"{arg}\""), "/f"])?;
+        reg(&[
+            "add",
+            &format!("{last}\\command"),
+            "/ve",
+            "/d",
+            &format!("\"{exe}\" --last-dir \"{arg}\""),
+            "/f",
+        ])?;
     }
     Ok("已添加右键菜单（仅对文件生效）".into())
 }
@@ -816,7 +954,11 @@ fn js_note(message: String) {
         }
     }
     use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&f) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&f)
+    {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -904,6 +1046,7 @@ fn main() {
         .manage(AppState {
             cfg: Mutex::new(cfg),
             running: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
             config_path,
             initial_paths,
             pick_dir_on_start,
@@ -923,8 +1066,8 @@ fn main() {
             }
             if quick_mode {
                 if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_min_size(Some(tauri::LogicalSize::new(520.0, 280.0)));
-                    let _ = win.set_size(tauri::LogicalSize::new(600.0, 310.0));
+                    let _ = win.set_min_size(Some(tauri::LogicalSize::new(580.0, 190.0)));
+                    let _ = win.set_size(tauri::LogicalSize::new(640.0, 210.0));
                     let _ = win.set_resizable(false);
                     let _ = win.center();
                 }
@@ -936,11 +1079,15 @@ fn main() {
             save_settings,
             pick_inputs,
             pick_folder,
+            pick_sevenzip,
+            open_sevenzip_site,
+            create_dir,
             pick_save,
             pick_backup,
             vault_export,
             vault_import,
             start_extract,
+            cancel_extract,
             detect_paths,
             vault_list,
             vault_add,
@@ -962,6 +1109,7 @@ fn main() {
             exit_picker,
             show_window,
             enter_quick,
+            resize_quick,
             win_minimize,
             win_toggle_max,
             win_is_max,
@@ -984,7 +1132,11 @@ mod tests {
         assert!(listing.parent.is_none(), "盘根不应该有上级");
         assert!(!listing.roots.is_empty(), "至少枚举出一个盘符");
         assert!(listing.error.is_none());
-        let names: Vec<String> = listing.items.iter().map(|i| i.name.to_lowercase()).collect();
+        let names: Vec<String> = listing
+            .items
+            .iter()
+            .map(|i| i.name.to_lowercase())
+            .collect();
         let mut sorted = names.clone();
         sorted.sort();
         assert_eq!(names, sorted, "目录要按名字排好");
@@ -1012,5 +1164,34 @@ mod tests {
         uniq.dedup();
         assert_eq!(paths, uniq, "候选落点不能重复");
         assert!(paths.len() <= 6);
+    }
+
+    #[test]
+    fn create_dir_makes_folder_and_rejects_bad_names() {
+        let root = std::env::temp_dir().join(format!("jieya_createdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().to_string();
+
+        let made = create_dir(root_s.clone(), "  新建 目录  ".into()).unwrap();
+        assert!(std::path::Path::new(&made).is_dir());
+        assert_eq!(
+            std::path::Path::new(&made)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            "新建 目录"
+        );
+
+        for bad in ["", ".", "..", "a/b", "c\\d", "x:y", "q?"] {
+            assert!(create_dir(root_s.clone(), bad.into()).is_err(), "{bad:?}");
+        }
+        assert!(
+            create_dir(root_s.clone(), "新建 目录".into()).is_err(),
+            "同名要拒绝"
+        );
+        assert!(create_dir("Z:\\nope-not-here".into(), "x".into()).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

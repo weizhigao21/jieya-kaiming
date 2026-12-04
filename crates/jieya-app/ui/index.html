@@ -44,7 +44,7 @@
 
       <nav class="actions" aria-label="工具栏">
         <button id="btn-files" class="btn primary"><svg class="i"><use href="#i-archive"/></svg>选择压缩包</button>
-        <button id="btn-folder" class="btn"><svg class="i"><use href="#i-folder"/></svg>文件夹</button>
+        <button id="btn-folder" class="btn"><svg class="i"><use href="#i-folder"/></svg>添加文件夹</button>
         <span class="divider" aria-hidden="true"></span>
         <button id="btn-theme" class="btn icon" title="切换深浅色" aria-label="切换深浅色"><svg class="i"><use href="#i-moon"/></svg></button>
         <div class="menu-wrap">
@@ -86,6 +86,7 @@
             <h2>任务</h2>
             <span id="task-count" class="count">0 项</span>
             <span class="flex"></span>
+            <button id="btn-cancel" class="link hidden" title="取消当前任务">取消</button>
             <button id="btn-clear-2" class="link" title="清空列表">清空</button>
           </header>
           <div class="listhead" aria-hidden="true">
@@ -153,11 +154,17 @@
       <div class="sheet-body">
         <label class="field">
           <span>7z.exe 路径</span>
-          <input id="set-sevenzip" type="text" placeholder="留空自动探测" />
+          <div class="field-row">
+            <input id="set-sevenzip" type="text" placeholder="留空自动探测" />
+            <button id="btn-pick-7z" type="button" class="btn sm">浏览</button>
+          </div>
         </label>
         <label class="field">
           <span>工作目录</span>
-          <input id="set-workdir" type="text" placeholder="跨卷交付与暂存用，留空用默认" />
+          <div class="field-row">
+            <input id="set-workdir" type="text" placeholder="跨卷交付与暂存用，留空用默认" />
+            <button id="btn-pick-workdir" type="button" class="btn sm">浏览</button>
+          </div>
         </label>
         <div class="row2">
           <label class="field">
@@ -256,8 +263,14 @@
       <button id="dp-sys" class="link">用系统对话框</button>
     </div>
     <div id="dp-list" class="dp-list" tabindex="0"></div>
+    <div id="dp-newrow" class="dp-newrow hidden">
+      <input id="dp-newname" type="text" placeholder="新文件夹名，回车创建" autocomplete="off" />
+      <button id="dp-newok" class="btn sm primary">创建</button>
+      <button id="dp-newcancel" class="btn sm">取消</button>
+    </div>
     <div class="dp-foot">
       <input id="dp-input" type="text" placeholder="粘贴路径后回车，可直接跳转" autocomplete="off" />
+      <button id="dp-new" class="link">新建文件夹</button>
       <button id="dp-cancel" class="btn">取消</button>
       <button id="dp-ok" class="btn primary">解压到这里</button>
     </div>
@@ -281,17 +294,30 @@
       </div>
     </header>
 
-    <div class="quick-body">
+    <div id="quick-body" class="quick-body">
       <div class="quick-file-row">
         <div id="quick-name" class="quick-name">准备解压…</div>
         <span id="quick-count" class="quick-count"></span>
       </div>
       <div id="quick-meta" class="quick-meta">等待开始</div>
 
-      <div class="quick-track"><div id="quick-fill" class="quick-fill"></div></div>
+      <ol id="quick-steps" class="qsteps">
+        <li class="qstep"><i></i><span>读取信息</span></li>
+        <li class="qstep"><i></i><span>查找密码</span></li>
+        <li class="qstep"><i></i><span>解压</span></li>
+        <li class="qstep"><i></i><span>整理输出</span></li>
+        <li class="qstep"><i></i><span>完成</span></li>
+      </ol>
+
+      <div class="quick-bar">
+        <div class="quick-track"><div id="quick-fill" class="quick-fill"></div></div>
+        <span id="quick-percent">0%</span>
+      </div>
       <div class="quick-line">
         <span id="quick-status">正在启动…</span>
-        <span id="quick-percent">0%</span>
+        <span class="quick-nums">
+          <span id="quick-elapsed">0.0 秒</span>
+        </span>
       </div>
       <div id="quick-note" class="quick-note"></div>
 

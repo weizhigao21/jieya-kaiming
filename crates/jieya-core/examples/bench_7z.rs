@@ -5,7 +5,6 @@
 //!
 //! 用法：cargo run --release --example bench_7z -- <archive.7z> [password]
 
-use std::io::Read;
 use std::time::Instant;
 
 use sevenz_rust2::{ArchiveReader, Error};

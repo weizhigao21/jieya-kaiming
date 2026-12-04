@@ -64,6 +64,8 @@ pub enum BundleError {
     EmptyPassword,
     #[error("密钥派生失败: {0}")]
     Kdf(String),
+    #[error("安全随机数生成失败，已拒绝用弱熵继续: {0}")]
+    Random(String),
 }
 
 pub struct BundleInfo {
@@ -74,29 +76,23 @@ pub struct BundleInfo {
     pub ciphertext_size: usize,
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+fn random_bytes<const N: usize>() -> Result<[u8; N], BundleError> {
     let mut buf = [0u8; N];
-    // getrandom 在 Windows 上走 RtlGenRandom，失败基本不可能；真失败就退回时间熵
-    if getrandom::getrandom(&mut buf).is_err() {
-        use sha2::{Digest, Sha256};
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let mut seed: Vec<u8> = Vec::new();
-        seed.extend_from_slice(nanos.to_le_bytes().as_slice());
-        seed.extend_from_slice(&(std::process::id() as u64).to_le_bytes());
-        let digest = Sha256::digest(&seed);
-        for i in 0..N {
-            buf[i] = digest[i % digest.len()];
-        }
-    }
-    buf
+    // salt/nonce 必须来自系统 CSPRNG。失败时直接报错，
+    // 绝不降级到「时间 + PID」这种可预测的弱熵。
+    getrandom::getrandom(&mut buf).map_err(|e| BundleError::Random(e.to_string()))?;
+    Ok(buf)
 }
 
-fn derive(password: &str, salt: &[u8], n_log2: u8, r: u8, p: u8) -> Result<([u8; 32], [u8; 32]), BundleError> {
-    let params = Params::new(n_log2, r as u32, p as u32, 64)
-        .map_err(|e| BundleError::Kdf(e.to_string()))?;
+fn derive(
+    password: &str,
+    salt: &[u8],
+    n_log2: u8,
+    r: u8,
+    p: u8,
+) -> Result<([u8; 32], [u8; 32]), BundleError> {
+    let params =
+        Params::new(n_log2, r as u32, p as u32, 64).map_err(|e| BundleError::Kdf(e.to_string()))?;
     let mut out = [0u8; 64];
     scrypt(password.as_bytes(), salt, &params, &mut out)
         .map_err(|e| BundleError::Kdf(e.to_string()))?;
@@ -167,8 +163,8 @@ pub fn seal(data: &[u8], password: &str, n_log2: u8) -> Result<Vec<u8>, BundleEr
     let p = DEFAULT_P;
     check_params(n_log2, r, p)?;
 
-    let salt: [u8; SALT_SIZE] = random_bytes();
-    let nonce: [u8; NONCE_SIZE] = random_bytes();
+    let salt: [u8; SALT_SIZE] = random_bytes()?;
+    let nonce: [u8; NONCE_SIZE] = random_bytes()?;
 
     let mut header = Vec::with_capacity(HEADER_SIZE);
     header.extend_from_slice(MAGIC);

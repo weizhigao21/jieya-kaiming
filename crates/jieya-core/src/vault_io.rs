@@ -20,6 +20,9 @@ const MAX_ENTRIES: usize = 20_000;
 const MAX_PASSWORD_LEN: usize = 512;
 const MAX_SOURCE_LEN: usize = 200;
 
+/// (password, source, hit_count, last_hit_at)
+type EntryRow = (String, String, i64, Option<String>);
+
 #[derive(Debug, Clone)]
 pub struct ExportResult {
     pub path: PathBuf,
@@ -103,7 +106,9 @@ pub fn export_vault(
     // 先写临时文件再 rename：导出一半被关掉，原文件不会被截成半个
     let tmp = dest.with_file_name(format!(
         "{}.tmp",
-        dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+        dest.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default()
     ));
     std::fs::write(&tmp, &blob)?;
     if std::fs::rename(&tmp, dest).is_err() {
@@ -126,7 +131,7 @@ fn bundle_err(e: BundleError) -> Error {
     }
 }
 
-fn validated_entries(payload: &Value) -> Result<Vec<(String, String, i64, Option<String>)>> {
+fn validated_entries(payload: &Value) -> Result<Vec<EntryRow>> {
     let obj = payload
         .as_object()
         .ok_or_else(|| transfer_err("备份内容不是有效的密码库数据"))?;
@@ -185,16 +190,18 @@ fn validated_entries(payload: &Value) -> Result<Vec<(String, String, i64, Option
                     .to_string(),
             ),
         };
-        rows.push((password.to_string(), source.to_string(), hit_count, last_hit_at));
+        rows.push((
+            password.to_string(),
+            source.to_string(),
+            hit_count,
+            last_hit_at,
+        ));
     }
     Ok(rows)
 }
 
 /// 解开容器字节，返回 `(条目, exported_at)`。不落盘、不合并。
-pub fn read_bundle_entries(
-    blob: &[u8],
-    password: &str,
-) -> Result<(Vec<(String, String, i64, Option<String>)>, Option<String>)> {
+pub fn read_bundle_entries(blob: &[u8], password: &str) -> Result<(Vec<EntryRow>, Option<String>)> {
     if password.is_empty() {
         return Err(transfer_err("口令不能为空"));
     }
@@ -217,8 +224,7 @@ pub fn import_vault(vault: &Vault, src: &Path, password: &str) -> Result<ImportR
     if password.is_empty() {
         return Err(transfer_err("口令不能为空"));
     }
-    let blob = std::fs::read(src)
-        .map_err(|e| transfer_err(format!("读不到备份文件：{e}")))?;
+    let blob = std::fs::read(src).map_err(|e| transfer_err(format!("读不到备份文件：{e}")))?;
     let (rows, exported_at) = read_bundle_entries(&blob, password)?;
     let total = rows.len();
     let (added, merged) = vault.import_entries(&rows)?;

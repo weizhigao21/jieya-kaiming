@@ -77,7 +77,10 @@ pub fn is_staging_root(path: &Path) -> bool {
     let Some(name) = p.file_name() else {
         return false;
     };
-    if !name.to_string_lossy().eq_ignore_ascii_case(STAGING_DIR_NAME) {
+    if !name
+        .to_string_lossy()
+        .eq_ignore_ascii_case(STAGING_DIR_NAME)
+    {
         return false;
     }
     // 父目录必须是盘根（再上一层没有父）
@@ -306,8 +309,7 @@ pub fn scan(workdir: &Path, store: Option<&TaskStore>, count_limit: usize) -> Ve
     for root in all_scan_roots(workdir) {
         for d in iter_task_dirs(&root) {
             let task_id = task_id_of(&d);
-            let task = task_id
-                .and_then(|id| store.and_then(|s| s.get(id).ok().flatten()));
+            let task = task_id.and_then(|id| store.and_then(|s| s.get(id).ok().flatten()));
             let (kind, reason) = classify(&d, task.as_ref(), &root);
             let (size, files) = dir_size(&d, count_limit);
             out.push(Leftover {
@@ -458,18 +460,30 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        assert_eq!(classify(&dir, Some(&task), &root).0, LeftoverKind::Unfinished);
+        assert_eq!(
+            classify(&dir, Some(&task), &root).0,
+            LeftoverKind::Unfinished
+        );
 
         task.status = TaskStatus::Done;
         task.delivery_error = "磁盘已满".into();
-        assert_eq!(classify(&dir, Some(&task), &root).0, LeftoverKind::NotDelivered);
+        assert_eq!(
+            classify(&dir, Some(&task), &root).0,
+            LeftoverKind::NotDelivered
+        );
 
         task.delivery_error.clear();
         task.extracted_dir = root.join("task_1").join("out").to_string_lossy().into();
-        assert_eq!(classify(&dir, Some(&task), &root).0, LeftoverKind::NotDelivered);
+        assert_eq!(
+            classify(&dir, Some(&task), &root).0,
+            LeftoverKind::NotDelivered
+        );
 
         task.extracted_dir = r"D:\downloads\a".into();
-        assert_eq!(classify(&dir, Some(&task), &root).0, LeftoverKind::Cleanable);
+        assert_eq!(
+            classify(&dir, Some(&task), &root).0,
+            LeftoverKind::Cleanable
+        );
 
         assert_eq!(classify(&dir, None, &root).0, LeftoverKind::Orphan);
         let _ = std::fs::remove_dir_all(&root);

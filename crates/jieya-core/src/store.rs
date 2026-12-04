@@ -49,7 +49,8 @@ const COLUMN_MIGRATIONS: [(&str, &str); 2] = [
     ),
 ];
 
-const SELECT_COLS: &str = "id, archive_path, archive_fingerprint, parent_id, depth, source, status, \
+const SELECT_COLS: &str =
+    "id, archive_path, archive_fingerprint, parent_id, depth, source, status, \
      password_used, error, extracted_dir, delivery_error, created_at, updated_at";
 
 /// 数据库里的一行任务（比运行期的 [`Task`] 多出时间戳与来源）。
@@ -246,7 +247,7 @@ impl TaskStore {
             .conn
             .prepare(&format!("SELECT {SELECT_COLS} FROM tasks ORDER BY id"))
             .map_err(other)?;
-        let rows = stmt.query_map([], |row| StoredTask::from_row(row)).map_err(other)?;
+        let rows = stmt.query_map([], StoredTask::from_row).map_err(other)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 

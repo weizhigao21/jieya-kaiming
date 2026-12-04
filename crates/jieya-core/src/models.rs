@@ -60,6 +60,9 @@ impl TaskStatus {
         }
     }
 
+    /// 从数据库里的状态字符串还原。语义是「宽松解析」，不是 `FromStr` 的严格
+    /// 约定（未知值落到 Failed），所以不实现标准 trait。
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> TaskStatus {
         match s {
             "pending" => TaskStatus::Pending,

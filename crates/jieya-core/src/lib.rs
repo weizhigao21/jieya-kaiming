@@ -40,7 +40,7 @@ pub use config::Config;
 pub use embedded::EmbeddedZip;
 pub use error::{Error, Result};
 pub use name_repair::{repair_tree, NameRepair};
-pub use pipeline::{Event, Pipeline, RunReport};
+pub use pipeline::{Event, Pipeline, RunReport, Stage};
 pub use sevenzip::SevenZip;
 pub use store::{StoredTask, TaskStore};
 pub use vault::Vault;

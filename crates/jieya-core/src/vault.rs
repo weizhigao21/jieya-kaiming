@@ -49,8 +49,8 @@ impl Vault {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)
-            .map_err(|e| Error::Config(format!("打开密码库失败: {e}")))?;
+        let conn =
+            Connection::open(db_path).map_err(|e| Error::Config(format!("打开密码库失败: {e}")))?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")
             .ok();
         conn.execute_batch(SCHEMA)
@@ -263,16 +263,12 @@ impl Vault {
         }
         let dir = if descending { "DESC" } else { "ASC" };
         match order {
-            "hits" => sql.push_str(&format!(
-                " ORDER BY hit_count {dir}, source ASC, id ASC"
-            )),
+            "hits" => sql.push_str(&format!(" ORDER BY hit_count {dir}, source ASC, id ASC")),
             "recent" => sql.push_str(&format!(
                 " ORDER BY (last_hit_at IS NULL) ASC, last_hit_at {dir}, id ASC"
             )),
             "password" => sql.push_str(&format!(" ORDER BY password {dir}, id ASC")),
-            _ => sql.push_str(&format!(
-                " ORDER BY source {dir}, hit_count DESC, id ASC"
-            )),
+            _ => sql.push_str(&format!(" ORDER BY source {dir}, hit_count DESC, id ASC")),
         }
         if limit > 0 {
             sql.push_str(&format!(" LIMIT {limit}"));

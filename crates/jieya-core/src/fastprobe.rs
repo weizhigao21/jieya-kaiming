@@ -24,40 +24,50 @@ pub enum Batch {
     Failed(String),
 }
 
-fn is_bad_password(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::MaybeBadPassword(_) | Error::PasswordRequired
-    )
+/// 密码错的判定要宽一点：7zAES 解出来的头部/条目是乱码，库报的往往是
+/// “invalid LZMA2 control byte” 这类解码错误或 CRC 不符，而不是 MaybeBadPassword。
+fn is_wrong_password(err: &Error) -> bool {
+    match err {
+        Error::MaybeBadPassword(_) | Error::PasswordRequired => true,
+        Error::NextHeaderCrcMismatch | Error::ChecksumVerificationFailed => true,
+        Error::Io(e, _) => e.kind() == std::io::ErrorKind::InvalidData,
+        _ => false,
+    }
 }
 
-/// 选第一个可读的加密条目；没有逐条加密标记时退回第一个文件（头部加密包）。
+/// 选一个用来验密码的条目：优先最小（解码最便宜），有逐条加密时优先加密条目。
+/// 头部加密的包用不到这一步，见 `header_only`。
 fn test_entry(reader: &ArchiveReader<std::fs::File>) -> Option<String> {
     let archive = reader.archive();
-    let encrypted = archive
-        .files
-        .iter()
-        .enumerate()
-        .find(|(i, f)| f.has_stream() && f.size() > 0 && archive.is_file_encrypted(*i))
-        .map(|(i, _)| i);
-    let first = archive
-        .files
-        .iter()
-        .enumerate()
-        .find(|(_, f)| f.has_stream() && f.size() > 0)
-        .map(|(i, _)| i);
-    encrypted
-        .or(first)
-        .map(|i| archive.files[i].name().to_string())
+    let pick = |only_encrypted: bool| {
+        archive
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                f.has_stream() && f.size() > 0 && (!only_encrypted || archive.is_file_encrypted(*i))
+            })
+            .min_by_key(|(_, f)| f.size())
+            .map(|(_, f)| f.name().to_string())
+    };
+    pick(true).or_else(|| pick(false))
 }
 
 /// 返回 `Match` / `Wrong`；结构不支持时返回 `Unsupported`，调用方回退 7z。
-pub fn verify(archive: &Path, password: &str) -> Probe {
+///
+/// `header_only`：头部加密（不给密码连目录都列不出来）的包，头部解得开、
+/// 能正常解析就说明密码对，没必要再去解包体——一个 1.4 GB 的条目光解码
+/// 就要十几秒，等于每次试密码都白读一遍全包。
+pub fn verify(archive: &Path, password: &str, header_only: bool) -> Probe {
     let mut reader = match ArchiveReader::open(archive, password.into()) {
         Ok(r) => r,
-        Err(e) if is_bad_password(&e) => return Probe::Wrong,
+        Err(e) if is_wrong_password(&e) => return Probe::Wrong,
         Err(e) => return Probe::Unsupported(format!("{e:?}")),
     };
+
+    if header_only {
+        return Probe::Match;
+    }
 
     let Some(name) = test_entry(&reader) else {
         return Probe::Unsupported("没有可读条目".into());
@@ -65,14 +75,19 @@ pub fn verify(archive: &Path, password: &str) -> Probe {
 
     match reader.read_file(&name) {
         Ok(_) => Probe::Match,
-        Err(e) if is_bad_password(&e) => Probe::Wrong,
+        Err(e) if is_wrong_password(&e) => Probe::Wrong,
         Err(e) => Probe::Unsupported(format!("{e:?}")),
     }
 }
 
 /// 多线程快筛。命中就立刻返回（不等同批其它候选跑完）；
 /// 全部错误返回 `AllWrong`；任一候选遇到不支持的结构就返回 `Unsupported`，让上层回退 7z。
-pub fn probe_candidates(archive: &Path, candidates: &[String], threads: usize) -> Batch {
+pub fn probe_candidates(
+    archive: &Path,
+    candidates: &[String],
+    threads: usize,
+    header_only: bool,
+) -> Batch {
     if candidates.is_empty() {
         return Batch::Failed("没有可试的候选密码".into());
     }
@@ -96,7 +111,7 @@ pub fn probe_candidates(archive: &Path, candidates: &[String], threads: usize) -
                 let Some(pwd) = candidates.get(index) else {
                     break;
                 };
-                match verify(archive, pwd) {
+                match verify(archive, pwd, header_only) {
                     Probe::Match => {
                         tried.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut slot) = found.lock() {

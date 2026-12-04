@@ -31,7 +31,7 @@ const USAGE: &str = r#"解压开镜（Rust 版）
   --max-depth <n>     递归深度上限（默认 5）
   --quiet             只输出结果
   --workdir <dir>     cleanup 的盘点根（默认配置的工作目录）
-  --db <path>         tasks 用的任务库（默认与密码库同一个 jieya.db）
+  --db <path>         tasks/vault 用的数据库（默认与密码库同一个 jieya.db）
   --all               cleanup prune 时连「请保留/待确认」也删（危险）
 "#;
 
@@ -203,11 +203,7 @@ fn run_cleanup(args: &[String]) -> ExitCode {
             lo.reason
         );
     }
-    println!(
-        "合计 {} 项，{}",
-        leftovers.len(),
-        human_size(total)
-    );
+    println!("合计 {} 项，{}", leftovers.len(), human_size(total));
 
     if action == "prune" {
         let (freed, errors) = jieya_core::cleanup::prune(&leftovers, &cfg.workdir, allow_unsafe);
@@ -281,7 +277,9 @@ fn run_vault(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--vault" => {
+            // --db 是帮助里对所有子命令通用的写法，vault 也认；
+            // 否则它会被当成位置参数，`vault add x --db p` 会把 "--db" 记成来源。
+            "--vault" | "--db" => {
                 i += 1;
                 db = args.get(i).map(PathBuf::from);
             }
@@ -315,9 +313,17 @@ fn run_vault(args: &[String]) -> ExitCode {
     match sub {
         "stats" => match vault.sources() {
             Ok(sources) => {
-                println!("密码库: {}（{} 条）", path.display(), vault.count().unwrap_or(0));
+                println!(
+                    "密码库: {}（{} 条）",
+                    path.display(),
+                    vault.count().unwrap_or(0)
+                );
                 for s in sources {
-                    let name = if s.source.is_empty() { "(无来源)" } else { &s.source };
+                    let name = if s.source.is_empty() {
+                        "(无来源)"
+                    } else {
+                        &s.source
+                    };
                     println!("  {:<24} {:>5} 条  命中 {}", name, s.count, s.total_hits);
                 }
                 ExitCode::SUCCESS
@@ -332,7 +338,11 @@ fn run_vault(args: &[String]) -> ExitCode {
                 eprintln!("用法: jieya vault add <密码> [来源]");
                 return ExitCode::FAILURE;
             };
-            let source = action.get(2).map(|s| s.as_str()).unwrap_or("");
+            let source = action
+                .get(2)
+                .filter(|s| !s.starts_with('-'))
+                .map(|s| s.as_str())
+                .unwrap_or("");
             match vault.add_manual(pwd, source) {
                 Ok(()) => {
                     println!("已录入（{}）", path.display());
@@ -365,10 +375,11 @@ fn run_vault(args: &[String]) -> ExitCode {
             }
         }
         "export" => {
-            let dest = action
-                .get(1)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| jieya_core::vault_io::default_export_path(&std::env::current_dir().unwrap_or_default()));
+            let dest = action.get(1).map(PathBuf::from).unwrap_or_else(|| {
+                jieya_core::vault_io::default_export_path(
+                    &std::env::current_dir().unwrap_or_default(),
+                )
+            });
             let Some(pwd) = resolve_vault_password(password) else {
                 return ExitCode::FAILURE;
             };
@@ -556,11 +567,7 @@ fn run_extract(args: &[String]) -> ExitCode {
                 archive,
                 depth,
             } => {
-                eprintln!(
-                    "[{task_id}] {} (第 {} 层)",
-                    archive.display(),
-                    depth + 1
-                )
+                eprintln!("[{task_id}] {} (第 {} 层)", archive.display(), depth + 1)
             }
             Event::TaskInfo {
                 task_id: _,
@@ -593,19 +600,17 @@ fn run_extract(args: &[String]) -> ExitCode {
                 }
             }
             Event::TaskDone {
-                task_id,
-                out_dir,
-                ..
+                task_id, out_dir, ..
             } => eprintln!("[{task_id}] 完成 → {}", out_dir.display()),
             Event::TaskFailed {
                 task_id, reason, ..
             } => eprintln!("[{task_id}] 失败: {reason}"),
             Event::TaskSkipped {
-                task_id,
-                reason,
-                ..
+                task_id, reason, ..
             } => eprintln!("[{task_id}] 跳过: {reason}"),
-            Event::Phase { task_id, message } => eprintln!("[{task_id}] {message}"),
+            Event::Phase {
+                task_id, message, ..
+            } => eprintln!("[{task_id}] {message}"),
             Event::NameRepaired {
                 task_id,
                 count,
