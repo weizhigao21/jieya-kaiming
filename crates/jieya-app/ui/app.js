@@ -525,6 +525,8 @@ async function loadVault() {
     const rows = await invoke("vault_list", { keyword, limit: 500 });
     const stats = await invoke("vault_stats");
     $("#vault-count").textContent = `${stats.count} 条`;
+    const hits = $("#vault-hits");
+    if (hits) hits.textContent = `命中缓存 ${stats.hits ?? 0} 个包`;
     const box = $("#vault-rows");
     box.innerHTML = "";
     if (!rows.length) {
@@ -590,6 +592,29 @@ async function importVault() {
     if (!src) return;
     const r = await invoke("vault_import", { src, password: pass });
     toast(`合并完成：新增 ${r.added} 条，更新 ${r.merged} 条，共 ${r.total} 条`);
+    loadVault();
+  } catch (e) { toast(String(e)); }
+}
+
+/// 清空「包 → 上次用过的密码」缓存。密码库不动，只是下次要重新试密码。
+/// 两段式确认：缓存清掉后老包会退回慢路径，手滑点不得。
+async function clearHits() {
+  const btn = $("#btn-vault-clear-hits");
+  if (!btn) return;
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "确认清空";
+    setTimeout(() => {
+      btn.dataset.armed = "0";
+      btn.textContent = "清空命中缓存";
+    }, 2500);
+    return;
+  }
+  btn.dataset.armed = "0";
+  btn.textContent = "清空命中缓存";
+  try {
+    const n = await invoke("vault_clear_hits");
+    toast(`已清空 ${n} 条命中缓存`);
     loadVault();
   } catch (e) { toast(String(e)); }
 }
@@ -1287,6 +1312,8 @@ function initUi() {
   $("#btn-vault-add").onclick = addVault;
   $("#btn-vault-export").onclick = exportVault;
   $("#btn-vault-import").onclick = importVault;
+  const clearHitsBtn = $("#btn-vault-clear-hits");
+  if (clearHitsBtn) clearHitsBtn.onclick = clearHits;
   $("#btn-clean-scan").onclick = scanClean;
   $("#btn-clean-prune").onclick = pruneClean;
   $("#btn-menu-install").onclick = async () => {

@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 jieya-core = { path = "../jieya-core" }
+rpassword = "7"

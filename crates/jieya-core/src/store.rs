@@ -282,6 +282,35 @@ impl TaskStore {
             .map_err(other)?;
         Ok(())
     }
+
+    /// 命中缓存里记了多少个包。
+    pub fn hits_count(&self) -> crate::Result<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM archive_hits", [], |row| row.get(0))
+            .map_err(other)?;
+        Ok(n as usize)
+    }
+
+    /// 忘掉某把密码的所有「包 → 密码」记录，返回删掉的行数。
+    ///
+    /// 密码从密码库删除时必须跟着清：缓存里的密码是明文，留在表里就等于
+    /// 「用户以为删掉了，其实还在，而且下次还会被当成首选候选去试」。
+    pub fn forget_password(&self, password: &str) -> crate::Result<usize> {
+        self.conn
+            .execute(
+                "DELETE FROM archive_hits WHERE password = ?1",
+                params![password],
+            )
+            .map_err(other)
+    }
+
+    /// 清空全部命中缓存，返回删掉的行数。密码库本身不受影响。
+    pub fn clear_hits(&self) -> crate::Result<usize> {
+        self.conn
+            .execute("DELETE FROM archive_hits", [])
+            .map_err(other)
+    }
 }
 
 fn other(e: impl std::fmt::Display) -> crate::Error {
@@ -382,6 +411,28 @@ mod tests {
         second.status = TaskStatus::Failed;
         store.update(&second).unwrap();
         assert!(store.find_done(r"D:\d.zip").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn hit_cache_can_be_forgotten_and_cleared() {
+        let db = temp_db("hits");
+        let mut store = TaskStore::open(&db).unwrap();
+        store.remember_hit(1, "pw-a").unwrap();
+        store.remember_hit(2, "pw-b").unwrap();
+        store.remember_hit(3, "pw-a").unwrap();
+        assert_eq!(store.hits_count().unwrap(), 3);
+
+        // 删掉一把密码：它名下两个包的缓存都要跟着消失
+        assert_eq!(store.forget_password("pw-a").unwrap(), 2);
+        assert_eq!(store.hit_password(1), None);
+        assert_eq!(store.hit_password(3), None);
+        assert_eq!(store.hit_password(2).as_deref(), Some("pw-b"));
+
+        assert_eq!(store.clear_hits().unwrap(), 1);
+        assert_eq!(store.hits_count().unwrap(), 0);
+        assert_eq!(store.forget_password("不存在").unwrap(), 0);
+
         let _ = std::fs::remove_dir_all(db.parent().unwrap());
     }
 }

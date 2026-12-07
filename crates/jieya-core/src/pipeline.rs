@@ -744,8 +744,10 @@ impl Pipeline {
         let cached = fp.and_then(|f| self.cached_hit(f));
         trace_mark("包指纹", &t_fp);
         if std::env::var_os("JIEYA_TRACE").is_some() {
+            // 只说「有没有缓存」，绝不打印密码本身：trace 常被贴到 issue 和日志里
             eprintln!(
-                "[trace] fp={fp:?} cached={cached:?} store_open={}",
+                "[trace] fp={fp:?} cached={} store_open={}",
+                cached.is_some(),
                 self.store.is_some()
             );
         }
@@ -796,6 +798,28 @@ impl Pipeline {
         let mut last_msg = String::new();
         let mut skipped_by_filter = 0usize;
         let mut index = 0usize;
+        // 被 ZipCrypto 预筛排除的候选：最后要拿 7z 复核一遍（排除 ≠ 密码错）
+        let mut excluded_by_filter: Vec<String> = Vec::new();
+        // 非 ZIP 的加密包：先用 `7z t` 只测一个条目，并行排除错误密码。
+        // 挑条目要挑最小的——7z 要把它整条解完才能判 CRC，1.4 GB 的条目
+        // 一条就要 0.9 秒，小条目几十毫秒。
+        let test_entry = task
+            .info
+            .as_ref()
+            .filter(|i| i.flag_encrypted && !i.needs_password_for_listing)
+            .and_then(|i| {
+                i.entries
+                    .iter()
+                    .filter(|e| e.encrypted && !e.is_dir && e.size > 0)
+                    .min_by_key(|e| e.size)
+                    .map(|e| e.path.clone())
+            });
+        // 只有 ZipCrypto 预筛需要 7z 兜底：它是「排除式」判定，规则写错就会把正确密码
+        // 静默排除。AES 的 2 字节校验值由 PBKDF2 派生，是权威判据，不必再验。
+        let filter_is_zipcrypto = matches!(
+            filter.as_ref().map(|f| &f.kind),
+            Some(crate::zip_crypto::FilterKind::ZipCrypto)
+        );
 
         let extract_pwd = |pwd: &str| -> Attempt {
             let task_id = task.id;
@@ -892,7 +916,12 @@ impl Pipeline {
                         frac: None,
                         message: "Rust 快筛：空密码通过".into(),
                     });
-                    return extract_pwd("");
+                    match extract_pwd("") {
+                        // 预筛命中但整包解不开：预筛可能是假阳性，别把剩下的候选一起丢掉，
+                        // 落到后面的兜底路径再试一遍
+                        Attempt::NeedsPassword { last_msg: msg } => last_msg = msg,
+                        other => return other,
+                    }
                 }
                 fastprobe::Probe::Wrong => {}
                 fastprobe::Probe::Unsupported(msg) => {
@@ -927,13 +956,26 @@ impl Pipeline {
                             frac: None,
                             message: "Rust 快筛命中，开始整包解压".into(),
                         });
-                        return extract_pwd(&pwd);
+                        match extract_pwd(&pwd) {
+                            // 预筛命中但整包解不开：快筛只验了一个条目/头部，可能是假阳性，
+                            // 别在这里收尾，落到后面的兜底路径把剩余候选试完
+                            Attempt::NeedsPassword { last_msg: msg } => last_msg = msg,
+                            other => return other,
+                        }
                     }
                     fastprobe::Batch::AllWrong(tried) => {
                         cleanup(out_dir);
-                        return Attempt::NeedsPassword {
-                            last_msg: format!("Rust 快筛试了 {tried} 个候选密码，均不正确"),
-                        };
+                        // 纯 Rust 快筛把「解码出错 / 校验和不符」一律当密码错，
+                        // 坏包因此会被误报成「需要密码」。让 7z 复核一次再下结论。
+                        if let Some(attempt) = self.confirm_all_wrong(
+                            archive,
+                            test_entry.as_deref(),
+                            tried,
+                            "Rust 快筛",
+                        ) {
+                            return attempt;
+                        }
+                        // 7z 认为空密码就能过：快筛结论不可信，落到后面的兜底路径
                     }
                     fastprobe::Batch::Unsupported(msg) => {
                         on_event(Event::Phase {
@@ -955,7 +997,7 @@ impl Pipeline {
             }
         }
 
-        // RAR 加密包：用进程内 unrar 解首个文件块判定密码，每个候选 5～10 ms。
+        // RAR 加密包：用进程内 unrar 校验首个文件判定密码，每个候选 5～10 ms。
         // 走 7z 的话每个候选要付 16～20 ms 的进程创建 + 杀软扫描，再叠一次包头重扫；
         // 28 个候选实测 470 ms，进程内只留 KDF + 首块 AES，成本能压到 1/10。
         // 只有 unrar 明确报 BadPassword 才判错，其它异常一律回退 7z 路径。
@@ -969,7 +1011,24 @@ impl Pipeline {
                 .as_ref()
                 .map(|i| i.flag_encrypted || i.needs_password_for_listing)
                 .unwrap_or(false);
-        if is_rar && filter.is_none() && aes_entries.is_none() && attempts.len() > 1 {
+        // unrar 的 test() 要把首个文件整条解完才算数：密码错时首块就报 BadPassword（几毫秒），
+        // 但密码对时得整条解完——十几 G 的视频就是几分钟白等，还不如交给 7z（多线程 + AES-NI）。
+        // 与 7z 快筛共用同一个上限，取「unrar 会挑中的那个条目」的大小。
+        let rar_probe_entry_size = task.info.as_ref().and_then(|i| {
+            i.entries
+                .iter()
+                .find(|e| !e.is_dir && e.size > 0)
+                .map(|e| e.size)
+        });
+        let rar_inproc_ok = rar_probe_entry_size
+            .map(|s| s <= INPROC_PROBE_MAX)
+            .unwrap_or(true);
+        if is_rar
+            && rar_inproc_ok
+            && filter.is_none()
+            && aes_entries.is_none()
+            && attempts.len() > 1
+        {
             let mut fast_ok = true;
             // 目录加密的包：探测那一步已经用 `-p""` 列过目录并失败，等于空密码已经试过，
             // 这里再开一次包只是重复劳动。
@@ -989,7 +1048,11 @@ impl Pipeline {
                             frac: None,
                             message: "RAR 进程内快筛：空密码通过".into(),
                         });
-                        return extract_pwd("");
+                        match extract_pwd("") {
+                            // 预筛命中但整包解不开：别把剩下的候选一起丢掉
+                            Attempt::NeedsPassword { last_msg: msg } => last_msg = msg,
+                            other => return other,
+                        }
                     }
                     rarprobe::Probe::Wrong => {}
                     rarprobe::Probe::Unsupported(msg) => {
@@ -1028,13 +1091,23 @@ impl Pipeline {
                             frac: None,
                             message: "RAR 快筛命中，开始整包解压".into(),
                         });
-                        return extract_pwd(&pwd);
+                        match extract_pwd(&pwd) {
+                            // unrar 只校验了首个文件，整包解不开说明预筛是假阳性
+                            Attempt::NeedsPassword { last_msg: msg } => last_msg = msg,
+                            other => return other,
+                        }
                     }
                     rarprobe::Batch::AllWrong(tried) => {
                         cleanup(out_dir);
-                        return Attempt::NeedsPassword {
-                            last_msg: format!("RAR 快筛试了 {tried} 个候选密码，均不正确"),
-                        };
+                        // 同 7z 快筛：让 7z 复核一次，区分「密码都不对」和「包本身坏了」
+                        if let Some(attempt) = self.confirm_all_wrong(
+                            archive,
+                            test_entry.as_deref(),
+                            tried,
+                            "RAR 快筛",
+                        ) {
+                            return attempt;
+                        }
                     }
                     rarprobe::Batch::Unsupported(msg) => {
                         on_event(Event::Phase {
@@ -1086,7 +1159,11 @@ impl Pipeline {
                     frac: None,
                     message: "候选密码命中（目录已解开），开始整包解压".into(),
                 });
-                return extract_pwd(&pwd);
+                match extract_pwd(&pwd) {
+                    // 目录解开了但整包解不开：别把剩余候选一起丢掉，落到串行兜底再试
+                    Attempt::NeedsPassword { last_msg: msg } => last_msg = msg,
+                    other => return other,
+                }
             }
             if errors == 0 && tried > 0 {
                 cleanup(out_dir);
@@ -1096,27 +1173,15 @@ impl Pipeline {
             }
         }
 
-        // 非 ZIP 的加密包：先用 `7z t` 只测一个条目，并行排除错误密码。
-        // 挑条目要挑最小的——7z 要把它整条解完才能判 CRC，1.4 GB 的条目
-        // 一条就要 0.9 秒，小条目几十毫秒。
-        let test_entry = task
-            .info
-            .as_ref()
-            .filter(|i| i.flag_encrypted && !i.needs_password_for_listing)
-            .and_then(|i| {
-                i.entries
-                    .iter()
-                    .filter(|e| e.encrypted && !e.is_dir && e.size > 0)
-                    .min_by_key(|e| e.size)
-                    .map(|e| e.path.clone())
-            });
-
         if filter.is_none() && aes_entries.is_none() {
             if let Some(entry) = test_entry.as_deref() {
                 // 空密码仍要真实试一次
                 if let Ok((0, text)) = self.sz.test_entry(archive, entry, "") {
                     if !text.contains("No files to process") {
-                        return extract_pwd("");
+                        match extract_pwd("") {
+                            Attempt::NeedsPassword { last_msg: msg } => last_msg = msg,
+                            other => return other,
+                        }
                     }
                 }
 
@@ -1142,7 +1207,11 @@ impl Pipeline {
                             frac: None,
                             message: "候选密码命中，开始整包解压".into(),
                         });
-                        return extract_pwd(&pwd);
+                        match extract_pwd(&pwd) {
+                            // 单条目测过了但整包解不开：继续往下把剩余候选试完
+                            Attempt::NeedsPassword { last_msg: msg } => last_msg = msg,
+                            other => return other,
+                        }
                     }
                     if errors == 0 {
                         cleanup(out_dir);
@@ -1169,6 +1238,7 @@ impl Pipeline {
                 if let Some(f) = &filter {
                     if !f.may_match(&pwd) {
                         skipped_by_filter += 1;
+                        excluded_by_filter.push(pwd.clone());
                         continue;
                     }
                 }
@@ -1283,12 +1353,9 @@ impl Pipeline {
                     task_id,
                     stage: Stage::Password,
                     frac: Some(index.saturating_sub(1) as f32 / total as f32),
-                    message: format!(
-                        "正在试候选密码 {}/{}：{}",
-                        index.saturating_sub(1),
-                        total,
-                        mask_password(&pwd)
-                    ),
+                    // 只报序号，不报密码的任何字符：这条消息会进前端并渲染到任务卡片，
+                    // 录屏、截图、肩窥都能看到，掩码留前两位等于白送
+                    message: format!("正在试候选密码 {}/{}", index.saturating_sub(1), total),
                 });
             }
 
@@ -1323,10 +1390,100 @@ impl Pipeline {
             }
         }
 
+        // ZipCrypto 预筛排除掉的候选：排除 ≠ 密码错，拿 7z 的话再验一遍。
+        // 只有拿到条目表才验——没有条目表时只能列目录，而目录没加密的包
+        // 列目录对任何密码都成功，拿它当判据会变成「随便挑一把就是它」。
+        if filter_is_zipcrypto && !excluded_by_filter.is_empty() {
+            if let Some(entry) = test_entry.as_deref() {
+                if let Some(pwd) = self.verify_excluded(archive, entry, &excluded_by_filter) {
+                    return extract_pwd(&pwd);
+                }
+            }
+        }
+
         if skipped_by_filter > 0 && last_msg.is_empty() {
-            last_msg = format!("{skipped_by_filter} 个候选被快速预筛排除");
+            last_msg = format!("{skipped_by_filter} 个候选被快速预筛排除（7z 复核也不通过）");
         }
         Attempt::NeedsPassword { last_msg }
+    }
+
+    /// 快筛把候选全判错之后，让 7z 复核一次：到底是密码都不对，还是包本身坏了。
+    ///
+    /// 纯 Rust 快筛把「解码出错 / 校验和不符」一律当密码错
+    /// （见 `fastprobe::is_wrong_password`），坏包因此会被误报成「需要密码」。
+    /// 7z 的报错能区分这两件事：
+    /// - 明确报密码错 → 维持「需要密码」
+    /// - 其它错误（CRC、截断、结构不对）→ 判失败，并把 7z 的原话带出去
+    /// - 退出码 0（空密码竟然能过）→ 快筛结论不可信，返回 `None` 让调用方落到兜底路径
+    fn confirm_all_wrong(
+        &self,
+        archive: &Path,
+        entry: Option<&str>,
+        tried: usize,
+        what: &str,
+    ) -> Option<Attempt> {
+        if std::env::var_os("JIEYA_TRACE").is_some() {
+            eprintln!("[trace] {what}全错（{tried} 个候选），交给 7z 复核");
+        }
+        let res = match entry {
+            // 有条目表：只测一个条目，几十毫秒
+            Some(e) => self.sz.test_entry(archive, e, ""),
+            // 目录加密的包：头部解不开就是密码错，列一次目录就够
+            None => self
+                .sz
+                .list_raw(archive, "")
+                .map(|(code, out, err)| (code, format!("{out}\n{err}"))),
+        };
+        match res {
+            Ok((0, _)) => None,
+            Ok((code, text)) => {
+                let (_, wrong_pw, msg) = probe::classify_extract(code, &text);
+                if wrong_pw {
+                    Some(Attempt::NeedsPassword {
+                        last_msg: format!("{what}试了 {tried} 个候选密码，均不正确"),
+                    })
+                } else {
+                    Some(Attempt::Failed {
+                        msg: format!("压缩包可能已损坏（7z：{msg}）"),
+                    })
+                }
+            }
+            Err(Error::Cancelled) => Some(Attempt::Cancelled),
+            // 7z 自己跑不起来（超时、被杀、找不到）：别把「复核不了」说成「包坏了」
+            Err(e) => Some(Attempt::NeedsPassword {
+                last_msg: format!("{what}试了 {tried} 个候选密码，均不正确（7z 复核失败：{e}）"),
+            }),
+        }
+    }
+
+    /// 用 7z 复核被 ZipCrypto 预筛排除的候选，返回 7z 认可的那一个。
+    ///
+    /// 预筛是「排除式」判定：bit 3（流式）包上校验字节取自 DOS 时间高字节，
+    /// 写入器若用 CRC 高字节，正确密码会被静默排除。排除 ≠ 密码错，
+    /// 所以最后要拿 7z 的话再验一遍——错误密码几十毫秒就报，不心疼。
+    fn verify_excluded(
+        &self,
+        archive: &Path,
+        entry: &str,
+        candidates: &[String],
+    ) -> Option<String> {
+        if std::env::var_os("JIEYA_TRACE").is_some() {
+            eprintln!(
+                "[trace] ZipCrypto 预筛排除 {} 个候选，交给 7z 复核",
+                candidates.len()
+            );
+        }
+        for pwd in candidates {
+            if self.cancelled() {
+                return None;
+            }
+            if let Ok((0, text)) = self.sz.test_entry(archive, entry, pwd) {
+                if !text.contains("No files to process") {
+                    return Some(pwd.clone());
+                }
+            }
+        }
+        None
     }
 
     /// 这个包的历史答案（没有记录就返回 `None`）。
@@ -1551,15 +1708,6 @@ fn actual_ext(path: &Path) -> String {
     path.extension()
         .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
         .unwrap_or_default()
-}
-
-fn mask_password(pwd: &str) -> String {
-    let chars: Vec<char> = pwd.chars().collect();
-    if chars.len() <= 2 {
-        return "*".repeat(chars.len());
-    }
-    let head: String = chars[..2].iter().collect();
-    format!("{head}{}", "*".repeat(chars.len() - 2))
 }
 
 fn trace_mark(msg: &str, t0: &std::time::Instant) {

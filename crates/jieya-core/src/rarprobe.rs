@@ -1,4 +1,4 @@
-//! RAR 密码进程内快筛：直接用 unrar 库解首个文件块，不再为每个候选起 7z 进程。
+//! RAR 密码进程内快筛：直接用 unrar 库校验首个文件，不为每个候选起 7z 进程。
 //!
 //! 为什么要这层：每个候选起一个 7z 进程，在 Windows 上光是创建进程 + 杀软扫描
 //! 就要 16～20 ms，28 个候选实测 470 ms（并发 2～16 线程几乎一样快，说明瓶颈
@@ -136,8 +136,12 @@ pub fn read_info(archive: &Path) -> Option<crate::models::ArchiveInfo> {
     Some(info)
 }
 
-/// 校验一个候选：打开包 → 找到第一个有内容的文件 → 读第一块。
+/// 校验一个候选：打开包 → 找到第一个有内容的文件 → 整条校验（不落盘、不缓冲）。
 /// 目录加密的包在 open 阶段就会报 `BadPassword`；只加密文件的包在读数据时报。
+///
+/// 这里用 `test()` 而不是 `read()`：两者在 unrar 侧都是 `Operation::Test`，
+/// 但 `read()` 走 `ReadToVec`，会把整条数据累加进 `Vec<u8>`——首个文件是十几 G 的
+/// 视频时，一个候选就要吃掉十几 G 内存，并行段 16 线程更是直接 OOM。
 pub fn verify(archive: &Path, password: &str) -> Probe {
     let mut cursor = match Archive::with_password(archive, password).open_for_processing() {
         Ok(c) => c,
@@ -152,14 +156,9 @@ pub fn verify(archive: &Path, password: &str) -> Probe {
         };
         let entry = header.entry();
         if entry.is_file() && entry.unpacked_size > 0 {
-            return match header.read() {
-                Ok((data, _)) => {
-                    if data.is_empty() {
-                        Probe::Unsupported("首块为空".into())
-                    } else {
-                        Probe::Match
-                    }
-                }
+            // test()：unrar 解完并校验 CRC，但数据不经过 Rust 侧的 Vec
+            return match header.test() {
+                Ok(_) => Probe::Match,
                 Err(e) => classify(&e, password),
             };
         }

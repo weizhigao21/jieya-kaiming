@@ -87,6 +87,11 @@
   `prune` 只删「产物已另有一份」的项，其余一律保留并给出原因
 - **密码库备份**：`jieya vault export` / `import` 用 scrypt + AES-256-CTR + HMAC 的
   `.vault` 容器，**与 Python 版同格式双向互通**；GUI 密码库面板也有导出/导入按钮
+- **本地存储是明文**：运行库 `%LOCALAPPDATA%\解压开镜\data\jieya.db` 里，密码库、
+  任务表的 `password_used`、以及「包指纹 → 上次用过的密码」缓存（`archive_hits`）
+  都是明文。**不要把这个数据目录放进云同步、备份或共享盘**；要带走就导出加密的
+  `.vault`。删除密码时会连带清掉它的缓存记录，`jieya vault clear-hits`（GUI 密码库
+  面板也有按钮）可单独清空缓存。加密运行库（DPAPI）尚未实现。
 - **右键菜单**：GUI 设置里一键添加，只写 `HKCU`，不需要管理员。菜单只注册在
   **文件**上，文件夹和目录空白处不会出现；旧版留在空目录的键会在启动时自动清掉。
   菜单三项：解压到当前目录 / 解压到上次目录 / 选择目录解压…
@@ -116,6 +121,7 @@
 .\target\release\jieya.exe vault add unknown999
 .\target\release\jieya.exe vault export D:\备份\passwords.vault --password 你的口令
 .\target\release\jieya.exe vault import D:\备份\passwords.vault --password 你的口令
+.\target\release\jieya.exe vault clear-hits   # 清空「包 → 上次用过的密码」缓存
 ```
 
 ## 构建

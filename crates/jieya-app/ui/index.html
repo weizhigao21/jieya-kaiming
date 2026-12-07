@@ -226,6 +226,12 @@
           <button id="btn-vault-import" class="btn sm">导入备份</button>
         </div>
         <p class="hint">口令同时用于加密与解密，丢失无法恢复。备份格式与 Python 版互通。</p>
+        <div class="subhead">隐私</div>
+        <div class="toolbar">
+          <button id="btn-vault-clear-hits" class="btn sm">清空命中缓存</button>
+          <span id="vault-hits" class="count"></span>
+        </div>
+        <p class="hint">本地密码库与「包 → 上次用过的密码」缓存都是明文存储在本机数据目录，请勿把该目录放进云同步或备份。删除密码时会连带清掉它的缓存记录。</p>
       </div>
     </div>
   </div>

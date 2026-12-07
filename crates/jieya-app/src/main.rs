@@ -701,7 +701,26 @@ fn vault_add(state: State<'_, AppState>, password: String, source: String) -> Re
 fn vault_delete(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
     let cfg = state.cfg.lock().map_err(|e| e.to_string())?.clone();
     let vault = Vault::open(&cfg.vault_path).map_err(|e| e.to_string())?;
-    vault.delete(id).map_err(|e| e.to_string())
+    // 先把密码本体取出来：库记录删掉后就查不到了，而命中缓存要靠它去清
+    let entry = vault.get(id).map_err(|e| e.to_string())?;
+    let deleted = vault.delete(id).map_err(|e| e.to_string())?;
+    if deleted {
+        if let Some(entry) = entry {
+            // archive_hits 里也是明文；不清掉的话，这把「已删除」的密码仍会被当成首选候选
+            if let Ok(store) = TaskStore::open(&cfg.vault_path) {
+                let _ = store.forget_password(&entry.password);
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// 清空「包指纹 → 上次用过的密码」缓存。密码库本身不动。
+#[tauri::command]
+fn vault_clear_hits(state: State<'_, AppState>) -> Result<usize, String> {
+    let cfg = state.cfg.lock().map_err(|e| e.to_string())?.clone();
+    let store = TaskStore::open(&cfg.vault_path).map_err(|e| e.to_string())?;
+    store.clear_hits().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -710,8 +729,13 @@ fn vault_stats(state: State<'_, AppState>) -> Result<Value, String> {
     let vault = Vault::open(&cfg.vault_path).map_err(|e| e.to_string())?;
     let count = vault.count().map_err(|e| e.to_string())?;
     let sources = vault.sources().map_err(|e| e.to_string())?;
+    // 命中缓存与密码库同库；打不开就报 0，不影响密码库本身
+    let hits = TaskStore::open(&cfg.vault_path)
+        .and_then(|s| s.hits_count())
+        .unwrap_or(0);
     Ok(json!({
         "count": count,
+        "hits": hits,
         "sources": sources.into_iter().map(|s| json!({
             "source": s.source, "count": s.count
         })).collect::<Vec<_>>()
@@ -1092,6 +1116,7 @@ fn main() {
             vault_list,
             vault_add,
             vault_delete,
+            vault_clear_hits,
             vault_stats,
             cleanup_scan,
             cleanup_prune,

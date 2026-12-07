@@ -16,9 +16,12 @@ const USAGE: &str = r#"解压开镜（Rust 版）
   jieya cleanup [scan|prune] [选项]   暂存区残留盘点/清理
   jieya tasks [--db <path>]           任务历史
   jieya vault [list|add|rm|stats]     密码库
+  jieya vault clear-hits              清空「包指纹 → 上次用过的密码」缓存（密码库不动）
   jieya vault export [备份.vault]      加密导出密码库（口令走 --password 或环境变量）
   jieya vault import <备份.vault>      解密合并到本地库
   jieya version                       显示版本与 7z
+
+注意: 本地密码库与命中缓存都是明文存在本机数据目录，不要把该目录放进云同步或备份。
 
 选项:
   --sevenzip <path>   指定 7z.exe
@@ -359,14 +362,41 @@ fn run_vault(args: &[String]) -> ExitCode {
                 eprintln!("用法: jieya vault rm <id>");
                 return ExitCode::FAILURE;
             };
+            // 先把密码本体取出来：库记录删掉后就查不到，而命中缓存要靠它去清
+            let entry = vault.get(id).ok().flatten();
             match vault.delete(id) {
                 Ok(true) => {
-                    println!("已删除 #{id}");
+                    // archive_hits 里也是明文；不清掉等于「用户以为删了，其实还在，
+                    // 而且下次还会被当成首选候选去试」
+                    let forgotten = entry
+                        .and_then(|e| {
+                            jieya_core::TaskStore::open(&path)
+                                .ok()
+                                .map(|store| store.forget_password(&e.password).unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if forgotten > 0 {
+                        println!("已删除 #{id}（连带清掉 {forgotten} 条命中缓存）");
+                    } else {
+                        println!("已删除 #{id}");
+                    }
                     ExitCode::SUCCESS
                 }
                 Ok(false) => {
                     eprintln!("没有 #{id}");
                     ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "clear-hits" => {
+            match jieya_core::TaskStore::open(&path).and_then(|store| store.clear_hits()) {
+                Ok(n) => {
+                    println!("已清空 {n} 条命中缓存（密码库本身不受影响）");
+                    ExitCode::SUCCESS
                 }
                 Err(e) => {
                     eprintln!("{e}");
@@ -459,13 +489,41 @@ fn resolve_vault_password(from_args: Option<String>) -> Option<String> {
             return Some(p);
         }
     }
-    eprint!("口令（直接回车取消）: ");
-    use std::io::Write;
+    use std::io::{IsTerminal, Write};
+    // 只有真终端才关回显：rpassword 在 Windows 上直接读 CONIN$，
+    // 管道/重定向输入时它读不到脚本给的内容，会一直等键盘。
+    let interactive = std::io::stdin().is_terminal();
+    eprint!(
+        "口令（直接回车取消{}）: ",
+        if interactive {
+            "，输入不回显"
+        } else {
+            ""
+        }
+    );
     let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return None;
-    }
+
+    let line = if interactive {
+        // 关掉回显再读：口令不会留在屏幕上，也不会进终端的输出历史
+        match rpassword::read_password() {
+            Ok(line) => {
+                // read_password 不回显换行，补一行让后续输出另起一行
+                eprintln!();
+                line
+            }
+            Err(e) => {
+                eprintln!("读取口令失败: {e}");
+                return None;
+            }
+        }
+    } else {
+        let mut buf = String::new();
+        if std::io::stdin().read_line(&mut buf).is_err() {
+            return None;
+        }
+        buf
+    };
+
     let pwd = line.trim_end_matches(['\r', '\n']).to_string();
     if pwd.is_empty() {
         eprintln!("已取消：口令不能为空");
